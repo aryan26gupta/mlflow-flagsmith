@@ -50,3 +50,44 @@ class PredictionError(MlflowFlagsmithError):
         super().__init__(message)
         self.alias = alias
         self.model_version = model_version
+
+
+class FlagsmithAdminError(MlflowFlagsmithError):
+    """The Flagsmith Admin API rejected a request or could not be reached.
+
+    ``status_code`` is ``None`` for transport failures (timeouts, connection errors).
+    Messages never contain credentials.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        method: str | None = None,
+        path: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.method = method
+        self.path = path
+
+
+class FlagsmithAuthError(FlagsmithAdminError):
+    """The Admin API credential was missing, invalid or not permitted (HTTP 401/403)."""
+
+
+class FlagsmithNotFoundError(FlagsmithAdminError):
+    """The requested Admin API resource does not exist (HTTP 404)."""
+
+
+class FlagsmithConflictError(FlagsmithAdminError):
+    """The Admin API refused the change because of existing state (HTTP 409)."""
+
+
+class InvalidSyncInputError(MlflowFlagsmithError):
+    """Operator input for a sync or experiment command is invalid (e.g. bad ``--weights``)."""
+
+
+class RegistryReadError(MlflowFlagsmithError):
+    """The Model Registry could not be read."""
