@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from mlflow_flagsmith.errors import AliasNotFoundError, ModelLoadError
-from mlflow_flagsmith.ports import FlagDecision, TraitValue
+from mlflow_flagsmith.ports import ConversionValue, FlagDecision, MetadataValue, TraitValue
 
 
 class FakePredictor:
@@ -104,6 +104,27 @@ class FakeExposureRecorder:
         if self.error is not None:
             raise self.error
         self.calls.append((flag_key, identifier, variant_key, experiment_id, traits))
+
+
+class FakeConversionRecorder:
+    """Collects conversions; optionally raises."""
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.calls: list[
+            tuple[str, str, ConversionValue | None, Mapping[str, MetadataValue] | None]
+        ] = []
+
+    def record_conversion(
+        self,
+        event: str,
+        identifier: str,
+        value: ConversionValue | None,
+        metadata: Mapping[str, MetadataValue] | None,
+    ) -> None:
+        if self.error is not None:
+            raise self.error
+        self.calls.append((event, identifier, value, metadata))
 
 
 class FakeRegistry:
