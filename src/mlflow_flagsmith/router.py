@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -14,10 +13,10 @@ import structlog
 from mlflow_flagsmith.errors import (
     ConfigurationError,
     InvalidFlagValueError,
-    InvalidIdentityError,
     PredictionError,
     RouterNotReadyError,
 )
+from mlflow_flagsmith.identity import identity_hash, validate_identifier
 from mlflow_flagsmith.ports import (
     ExposureRecorder,
     FlagDecision,
@@ -27,8 +26,6 @@ from mlflow_flagsmith.ports import (
     TraitValue,
 )
 from mlflow_flagsmith.routing import FallbackReason, RouteConfig, RouteSource, parse_flag_value
-
-MAX_IDENTIFIER_LENGTH = 1000
 
 
 @dataclass(frozen=True)
@@ -70,11 +67,6 @@ class _Decision:
     fallback_reason: FallbackReason | None
     in_experiment: bool
     exposure: _Exposure | None = None
-
-
-def identity_hash(identifier: str) -> str:
-    """Return a short, non-reversible tag for logging an identifier."""
-    return hashlib.sha256(identifier.encode()).hexdigest()[:12]
 
 
 class FlagRoutedModel:
@@ -199,7 +191,7 @@ class FlagRoutedModel:
     ) -> RoutedPrediction:
         """Route ``identifier`` to an alias and run the model on ``data``."""
         started = time.perf_counter()
-        identifier = _validate_identifier(identifier)
+        identifier = validate_identifier(identifier)
         snapshot = self._read_snapshot()
         if snapshot is None:
             raise RouterNotReadyError("router has not completed its first refresh")
@@ -317,14 +309,3 @@ def _exposure_for(flag: FlagDecision) -> _Exposure | None:
     if not flag.in_experiment or flag.variant_key is None or flag.experiment_id is None:
         return None
     return _Exposure(flag.variant_key, flag.experiment_id)
-
-
-def _validate_identifier(identifier: object) -> str:
-    if not isinstance(identifier, str):
-        raise InvalidIdentityError("identifier must be a string")
-    stripped = identifier.strip()
-    if not stripped:
-        raise InvalidIdentityError("identifier must not be empty")
-    if len(stripped) > MAX_IDENTIFIER_LENGTH:
-        raise InvalidIdentityError(f"identifier exceeds {MAX_IDENTIFIER_LENGTH} characters")
-    return stripped

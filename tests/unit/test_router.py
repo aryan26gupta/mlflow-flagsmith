@@ -16,8 +16,9 @@ from mlflow_flagsmith.errors import (
     PredictionError,
     RouterNotReadyError,
 )
+from mlflow_flagsmith.identity import identity_hash
 from mlflow_flagsmith.ports import FlagDecision
-from mlflow_flagsmith.router import FlagRoutedModel, identity_hash
+from mlflow_flagsmith.router import FlagRoutedModel
 from mlflow_flagsmith.routing import FallbackReason, RouteSource
 from tests.fakes import FakeEvaluator, FakeExposureRecorder, FakeRegistry
 
