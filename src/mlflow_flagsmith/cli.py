@@ -14,7 +14,7 @@ import json
 import logging
 import sys
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, NoReturn, TextIO
 
 import structlog
@@ -22,6 +22,7 @@ from pydantic import ValidationError
 
 from mlflow_flagsmith import __version__
 from mlflow_flagsmith.adapters.flagsmith_admin import AuthScheme, FlagsmithAdminClient
+from mlflow_flagsmith.capabilities import experimentation_blocker
 from mlflow_flagsmith.config import AdminSettings
 from mlflow_flagsmith.doctor import run_doctor
 from mlflow_flagsmith.errors import MlflowFlagsmithError
@@ -337,7 +338,7 @@ def _cmd_warehouse(
     admin = deps.admin(settings, args.auth)
     try:
         assessment = read_assessment(admin, settings.environment_key)
-        plan = plan_warehouse(assessment, allow_overwrite=args.overwrite)
+        plan = _guard_capability(plan_warehouse(assessment, allow_overwrite=args.overwrite), admin)
         result = None
         if _should_apply(args, plan):
             result = WarehouseExecutor(
@@ -348,6 +349,19 @@ def _cmd_warehouse(
     return _emit(
         args, out, "warehouse ensure (Flagsmith database mode)", plan, result, "warehouse ensure"
     )
+
+
+def _guard_capability(plan: Plan, admin: FlagsmithAdminPort) -> Plan:
+    """Block a plan that has work to do when the server reports Experimentation disabled.
+
+    The dry run is blocked too, so it shows what ``--apply`` would really do.
+    """
+    if not plan.changes:
+        return plan
+    reason = experimentation_blocker(admin)
+    if reason is None:
+        return plan
+    return replace(plan, blockers=(*plan.blockers, reason))
 
 
 def _cmd_doctor(
@@ -379,6 +393,8 @@ def _cmd_experiment(
             )
             return EXIT_OK
         plan = _plan_experiment(args, settings, ctx)
+        if command == "create":
+            plan = _guard_capability(plan, admin)
         result = None
         if _should_apply(args, plan):
             result = ExperimentExecutor(admin, ctx, settings.environment_key).apply(plan)

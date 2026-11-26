@@ -13,6 +13,11 @@ from enum import Enum
 from typing import TypeVar
 
 from mlflow_flagsmith.admin_models import MULTIVARIATE, Feature, FeatureEnvState
+from mlflow_flagsmith.capabilities import (
+    Level,
+    assess_experimentation,
+    assess_version,
+)
 from mlflow_flagsmith.config import AdminSettings
 from mlflow_flagsmith.errors import (
     AliasNotFoundError,
@@ -116,8 +121,8 @@ def run_doctor(
     """Run every check and return the checklist; never raises for expected failures."""
     results: list[CheckResult] = []
     env_key = settings.environment_key
-
     auth_ok, environment_result = _check_environment(admin, settings, results)
+    results.extend(_server_checks(admin))  # /version/ is public: runs even if auth failed
     if not auth_ok:
         for name in _DEPENDENT_CHECKS:
             results.append(_skip(name, "skipped: admin authentication failed"))
@@ -136,6 +141,31 @@ def run_doctor(
     registry = _read_registry(reader, settings, results)
     _feature_checks(admin, settings, registry, results)
     return DoctorReport(tuple(results))
+
+
+_LEVEL_STATUS = {
+    Level.OK: CheckStatus.PASS,
+    Level.WARN: CheckStatus.WARN,
+    Level.FAIL: CheckStatus.FAIL,
+}
+
+
+def _server_checks(admin: FlagsmithAdminPort) -> list[CheckResult]:
+    """Capability (FAIL if off) and version (WARN only). ``/version/`` is unauthenticated."""
+    try:
+        info = admin.get_server_info()
+    except FlagsmithAdminError as err:
+        note = f"could not read <host>/version/ ({err}); expected on SaaS"
+        return [
+            _warn("server capability", note),
+            _warn("server version", note),
+        ]
+    capability = assess_experimentation(info)
+    version = assess_version(info.version)
+    return [
+        CheckResult("server capability", _LEVEL_STATUS[capability.level], capability.message),
+        CheckResult("server version", _LEVEL_STATUS[version.level], version.message),
+    ]
 
 
 _DEPENDENT_CHECKS = (

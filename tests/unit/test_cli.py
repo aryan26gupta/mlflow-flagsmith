@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from mlflow_flagsmith.adapters.flagsmith_admin import AuthScheme
+from mlflow_flagsmith.admin_models import ServerInfo
 from mlflow_flagsmith.cli import CliDeps, build_parser, main, settings_from_args
 from mlflow_flagsmith.config import AdminSettings
 from mlflow_flagsmith.errors import FlagsmithAdminError, RegistryReadError
@@ -397,3 +398,36 @@ def test_experiment_custom_names() -> None:
     assert h.admin.experiments[ENV][0].name == "my-exp"
     assert h.admin.metrics[ENV][0].name == "revenue"
     assert h.admin.last_new_experiment.rollout_percentage == 50
+
+
+# -- experimentation capability guard -----------------------------------------------
+
+
+def test_experiment_create_blocked_when_experimentation_disabled() -> None:
+    admin = FakeAdmin()
+    admin.seed_warehouse()
+    admin.seed_feature(options=(("challenger", "challenger", 20), ("social", "social", 10)))
+    admin.server_info = ServerInfo("2.295.2", False, False)
+    h = Harness(admin)
+    for extra in ([], ["--apply"]):
+        code, out, _ = h.run("experiment", "create", *BASE, "--metric-event", "e", *extra)
+        assert code == 2 and "Experimentation is disabled" in out
+    assert admin.experiments[ENV] == []
+
+
+def test_warehouse_ensure_blocked_when_experimentation_disabled_but_noop_when_correct() -> None:
+    admin = FakeAdmin()
+    admin.server_info = ServerInfo("2.295.2", False, False)
+    h = Harness(admin)
+    code, out, _ = h.run("warehouse", "ensure", *BASE, "--apply")
+    assert code == 2 and "Experimentation is disabled" in out
+    assert admin.warehouses[ENV] == []
+    admin.seed_warehouse()
+    assert h.run("warehouse", "ensure", *BASE)[0] == 0  # nothing to do, nothing blocked
+
+
+def test_capability_guard_ignores_unreachable_version_endpoint() -> None:
+    admin = FakeAdmin()
+    admin.fail_on["get_server_info"] = FlagsmithAdminError("404")
+    h = Harness(admin)
+    assert h.run("warehouse", "ensure", *BASE, "--apply")[0] == 0

@@ -19,6 +19,7 @@ from mlflow_flagsmith.admin_models import (
     MetricAttachment,
     MvOption,
     NewExperiment,
+    ServerInfo,
 )
 from mlflow_flagsmith.config import AdminSettings
 from mlflow_flagsmith.errors import (
@@ -435,3 +436,61 @@ def test_credential_from_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     assert credential_from_settings(with_token, "token").header_value() == "Token utok"
     client = FlagsmithAdminClient.from_settings(settings)
     client.close()
+
+
+# -- server info (<host>/version/) ------------------------------------------------
+
+
+def test_get_server_info_uses_host_root_and_same_timeout() -> None:
+    client, session = make(
+        FakeResponse(
+            200,
+            {
+                "image_tag": "2.295.2",
+                "experimentation_enabled": True,
+                "is_saas": False,
+                "package_versions": {".": "2.295.2"},
+            },
+        )
+    )
+    assert client.get_server_info() == ServerInfo("2.295.2", True, False)
+    (call,) = session.calls
+    assert call["url"] == "http://flag/version/"  # host root, not under /api/v1
+    assert call["timeout"] == 7
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ({}, ServerInfo(None, None, None)),
+        ({"image_tag": 5, "experimentation_enabled": "yes"}, ServerInfo(None, None, None)),
+        (
+            {"image_tag": "latest", "experimentation_enabled": False},
+            ServerInfo("latest", False, None),
+        ),
+    ],
+)
+def test_get_server_info_tolerates_missing_or_odd_fields(body: Any, expected: ServerInfo) -> None:
+    client, _ = make(FakeResponse(200, body))
+    assert client.get_server_info() == expected
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        FakeResponse(200, ["not", "an", "object"]),
+        FakeResponse(200, text="<html>"),
+        FakeResponse(404, {"detail": "no"}),
+    ],
+)
+def test_get_server_info_errors_are_admin_errors(response: FakeResponse) -> None:
+    client, _ = make(response)
+    with pytest.raises(FlagsmithAdminError):
+        client.get_server_info()
+
+
+def test_get_server_info_transport_error_and_redaction() -> None:
+    client, _ = make(requests.ConnectionError(SECRET))
+    with pytest.raises(FlagsmithAdminError) as caught:
+        client.get_server_info()
+    assert SECRET not in str(caught.value)

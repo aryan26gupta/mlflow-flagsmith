@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, TypeVar
+from urllib.parse import urlsplit
 
 import requests
 import structlog
@@ -29,6 +30,7 @@ from mlflow_flagsmith.admin_models import (
     MetricResultSummary,
     MvOption,
     NewExperiment,
+    ServerInfo,
     WarehouseConnection,
 )
 from mlflow_flagsmith.config import AdminSettings
@@ -88,6 +90,8 @@ class FlagsmithAdminClient:
         logger: structlog.stdlib.BoundLogger | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
+        parts = urlsplit(self._base_url)
+        self._host_root = f"{parts.scheme}://{parts.netloc}"
         self._credential = credential
         self._timeout = timeout_seconds
         self._session = session or requests.Session()
@@ -114,6 +118,14 @@ class FlagsmithAdminClient:
         """Close the session if this client created it."""
         if self._owns_session:
             self._session.close()
+
+    # -- server -------------------------------------------------------------------
+
+    def get_server_info(self) -> ServerInfo:
+        """Read ``<host>/version/``. It lives at the host root, outside ``/api/v1``."""
+        body = self._request("GET", "/version/", root=True)
+        _require(isinstance(body, dict), "version response is not an object")
+        return _parse_server_info(body)
 
     # -- environments -------------------------------------------------------------
 
@@ -366,8 +378,9 @@ class FlagsmithAdminClient:
         *,
         json: Mapping[str, Any] | None = None,
         params: Mapping[str, Any] | None = None,
+        root: bool = False,
     ) -> Any:
-        url = f"{self._base_url}{path}"
+        url = f"{self._host_root if root else self._base_url}{path}"
         try:
             response = self._session.request(
                 method,
@@ -451,6 +464,17 @@ def _parsed(parser: Callable[[Mapping[str, Any]], T], item: Any, what: str) -> T
         raise FlagsmithAdminError(
             f"unexpected Admin API response: bad {what} ({type(err).__name__}: {err})"
         ) from err
+
+
+def _parse_server_info(body: Mapping[str, Any]) -> ServerInfo:
+    version = body.get("image_tag")
+    enabled = body.get("experimentation_enabled")
+    saas = body.get("is_saas")
+    return ServerInfo(
+        version=version if isinstance(version, str) else None,
+        experimentation_enabled=enabled if isinstance(enabled, bool) else None,
+        is_saas=saas if isinstance(saas, bool) else None,
+    )
 
 
 def _as_list(body: Any) -> list[Any]:

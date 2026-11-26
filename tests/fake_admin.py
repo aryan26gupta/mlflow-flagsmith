@@ -20,6 +20,7 @@ from mlflow_flagsmith.admin_models import (
     Metric,
     MvOption,
     NewExperiment,
+    ServerInfo,
     WarehouseConnection,
 )
 from mlflow_flagsmith.errors import (
@@ -49,6 +50,7 @@ class FakeAdmin:
         self.metrics: dict[str, list[Metric]] = {k: [] for k in environment_keys}
         self.experiments: dict[str, list[Experiment]] = {k: [] for k in environment_keys}
         self.results: dict[tuple[str, int], ExperimentResults | None] = {}
+        self.server_info: ServerInfo = ServerInfo("2.295.2", True, False)
         self.calls: list[str] = []
         self.fail_on: dict[str, Exception] = {}
         self._ids = 100
@@ -107,6 +109,12 @@ class FakeAdmin:
         state = self.states[(env_key, feature.id)]
         keys = {o.id: o.key for o in feature.options}
         return {str(keys[a.option_id]): a.percentage for a in state.allocations}
+
+    # -- server ---------------------------------------------------------------
+
+    def get_server_info(self) -> ServerInfo:
+        self._enter("get_server_info")
+        return self.server_info
 
     # -- environments ---------------------------------------------------------
 

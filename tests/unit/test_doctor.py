@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-from mlflow_flagsmith.admin_models import EnvironmentInfo
+from mlflow_flagsmith.admin_models import EnvironmentInfo, ServerInfo
 from mlflow_flagsmith.config import AdminSettings
 from mlflow_flagsmith.doctor import CheckStatus, DoctorReport, run_doctor
 from mlflow_flagsmith.errors import (
@@ -53,6 +53,8 @@ def test_healthy_setup_passes_everything() -> None:
     assert all(c.status is CheckStatus.PASS for c in report.checks), report.render()
     assert report.exit_code == 0
     assert {c.name for c in report.checks} >= {
+        "server capability",
+        "server version",
         "admin auth",
         "environment",
         "warehouse",
@@ -82,7 +84,8 @@ def test_auth_failure_skips_the_rest() -> None:
     report = run(admin)
     assert report.exit_code == 1
     assert statuses(report)["admin auth"] is CheckStatus.FAIL
-    assert all(c.status is CheckStatus.SKIP for c in report.checks if c.name != "admin auth")
+    independent = {"admin auth", "server capability", "server version"}  # /version/ is public
+    assert all(c.status is CheckStatus.SKIP for c in report.checks if c.name not in independent)
     assert "rejected (HTTP 401)" in report.checks[0].message
 
 
@@ -260,3 +263,47 @@ def test_allocation_overflow_and_disabled_flag() -> None:
     )
     s = statuses(run(admin))
     assert s["allocations"] is CheckStatus.FAIL and s["flag enabled"] is CheckStatus.WARN
+
+
+# -- server capability / version --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("info", "capability", "version", "exit_code"),
+    [
+        (ServerInfo("2.295.2", True, False), CheckStatus.PASS, CheckStatus.PASS, 0),
+        (ServerInfo("2.295.2", False, False), CheckStatus.FAIL, CheckStatus.PASS, 1),
+        (ServerInfo("2.290.0", True, False), CheckStatus.PASS, CheckStatus.WARN, 0),
+        (ServerInfo("2.300.0", True, False), CheckStatus.PASS, CheckStatus.WARN, 0),
+        (ServerInfo("latest", True, False), CheckStatus.PASS, CheckStatus.WARN, 0),
+        (ServerInfo(None, None, None), CheckStatus.WARN, CheckStatus.WARN, 0),
+    ],
+)
+def test_server_checks(
+    info: ServerInfo, capability: CheckStatus, version: CheckStatus, exit_code: int
+) -> None:
+    admin = healthy()
+    admin.server_info = info
+    report = run(admin)
+    found = statuses(report)
+    assert (found["server capability"], found["server version"]) == (capability, version)
+    assert report.exit_code == exit_code
+
+
+def test_unreachable_version_endpoint_only_warns() -> None:
+    admin = healthy()
+    admin.fail_on["get_server_info"] = FlagsmithAdminError("HTTP 404")
+    report = run(admin)
+    found = statuses(report)
+    assert found["server capability"] is CheckStatus.WARN
+    assert found["server version"] is CheckStatus.WARN
+    assert report.exit_code == 0
+    assert "SaaS" in report.render()
+
+
+def test_server_checks_run_even_when_auth_fails() -> None:
+    admin = healthy()
+    admin.fail_on["get_environment"] = FlagsmithAuthError("no", status_code=401)
+    found = statuses(run(admin))
+    assert found["server capability"] is CheckStatus.PASS
+    assert found["admin auth"] is CheckStatus.FAIL

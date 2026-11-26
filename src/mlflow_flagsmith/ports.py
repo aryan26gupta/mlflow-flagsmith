@@ -15,6 +15,7 @@ from mlflow_flagsmith.admin_models import (
     Metric,
     MvOption,
     NewExperiment,
+    ServerInfo,
     WarehouseConnection,
 )
 
@@ -123,6 +124,13 @@ class FlagsmithAdminPort(Protocol):
 
     def close(self) -> None:
         """Release any underlying connection resources."""
+        ...
+
+    def get_server_info(self) -> ServerInfo:
+        """Return the server's version and capabilities from ``<host>/version/``.
+
+        Raises ``FlagsmithAdminError`` if the endpoint is unreachable or not understood.
+        """
         ...
 
     def get_environment(self, environment_key: str) -> EnvironmentInfo:

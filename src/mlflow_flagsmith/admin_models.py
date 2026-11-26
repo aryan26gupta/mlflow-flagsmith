@@ -159,3 +159,12 @@ class NewExperiment:
     rollout_percentage: float
     allocations: Mapping[int, float]
     metrics: tuple[MetricAttachment, ...] = ()
+
+
+@dataclass(frozen=True)
+class ServerInfo:
+    """What ``GET <host>/version/`` reports. ``None`` means the server did not say."""
+
+    version: str | None
+    experimentation_enabled: bool | None
+    is_saas: bool | None
