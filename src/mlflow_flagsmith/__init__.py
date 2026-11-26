@@ -9,6 +9,7 @@ from mlflow_flagsmith.errors import (
     InvalidIdentityError,
     MlflowFlagsmithError,
     ModelLoadError,
+    PredictionError,
     RouterNotReadyError,
 )
 from mlflow_flagsmith.router import FlagRoutedModel, RoutedPrediction
@@ -23,6 +24,7 @@ __all__ = [
     "InvalidIdentityError",
     "MlflowFlagsmithError",
     "ModelLoadError",
+    "PredictionError",
     "RouteConfig",
     "RouteSource",
     "RoutedPrediction",

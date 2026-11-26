@@ -18,6 +18,8 @@ class FakePredictor:
         self.version = version
 
     def predict(self, data: Any) -> Any:
+        if data == "explode":
+            raise RuntimeError("model exploded")
         return {"version": self.version, "data": data}
 
 
@@ -32,12 +34,16 @@ class FakeEvaluator:
         value_override: object = None,
         error: Exception | None = None,
         in_experiment: bool = True,
+        experiment_id: int | None = 7,
+        variant_override: str | None = None,
     ) -> None:
         self.weights = dict(weights or {"champion": 100})
         self.enabled = enabled
         self.value_override = value_override
         self.error = error
         self.in_experiment = in_experiment
+        self.experiment_id = experiment_id
+        self.variant_override = variant_override
         self.calls: list[tuple[str, str, Mapping[str, TraitValue] | None]] = []
 
     def bucket(self, identifier: str) -> str:
@@ -63,9 +69,30 @@ class FakeEvaluator:
         return FlagDecision(
             enabled=self.enabled,
             value=value,
-            variant_key=alias,
+            variant_key=self.variant_override or alias,
             in_experiment=self.in_experiment,
+            experiment_id=self.experiment_id,
         )
+
+
+class FakeExposureRecorder:
+    """Collects exposures; optionally raises."""
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.calls: list[tuple[str, str, str, int, Mapping[str, TraitValue] | None]] = []
+
+    def record_exposure(
+        self,
+        flag_key: str,
+        identifier: str,
+        variant_key: str,
+        experiment_id: int,
+        traits: Mapping[str, TraitValue] | None,
+    ) -> None:
+        if self.error is not None:
+            raise self.error
+        self.calls.append((flag_key, identifier, variant_key, experiment_id, traits))
 
 
 class FakeRegistry:

@@ -13,13 +13,16 @@ from mlflow_flagsmith.errors import (
     AliasNotFoundError,
     ConfigurationError,
     InvalidIdentityError,
+    PredictionError,
     RouterNotReadyError,
 )
+from mlflow_flagsmith.ports import FlagDecision
 from mlflow_flagsmith.router import FlagRoutedModel, identity_hash
 from mlflow_flagsmith.routing import FallbackReason, RouteSource
-from tests.fakes import FakeEvaluator, FakeRegistry
+from tests.fakes import FakeEvaluator, FakeExposureRecorder, FakeRegistry
 
 QUIET = structlog.make_filtering_bound_logger(logging.CRITICAL)(None, [], {})
+FlagDecisionNoVariant = FlagDecision(True, "challenger", None, True, 7)
 ALIASES = ["champion", "challenger", "social"]
 VERSIONS = {"champion": "1", "challenger": "2", "social": "3"}
 
@@ -30,6 +33,7 @@ def make_router(
     *,
     refresh: bool = True,
     logger: Any = QUIET,
+    recorder: FakeExposureRecorder | None = None,
 ) -> tuple[FlagRoutedModel, FakeEvaluator, FakeRegistry]:
     evaluator = evaluator or FakeEvaluator({"champion": 70, "challenger": 20, "social": 10})
     registry = registry or FakeRegistry(VERSIONS)
@@ -40,6 +44,7 @@ def make_router(
         flag_key="routing",
         default_alias="champion",
         aliases=ALIASES,
+        exposure_recorder=recorder,
         logger=logger,
     )
     if refresh:
@@ -217,17 +222,42 @@ def test_default_alias_failure_keeps_previous_snapshot(failure: str) -> None:
     assert router.predict("u", None).model_version == "1"
 
 
-def test_non_default_failure_degrades_gracefully() -> None:
+def test_never_loaded_alias_failure_is_dropped() -> None:
     router, _, registry = make_router(
         FakeEvaluator({"challenger": 100}), refresh=False, logger=None
     )
     registry.load_failures.add("2")
     with capture_logs() as logs:
         router.refresh()
-    assert any(entry["event"] == "alias_refresh_failed" for entry in logs)
+    failures = [entry for entry in logs if entry["event"] == "alias_refresh_failed"]
+    assert [entry["stale"] for entry in failures] == [False]
     result = router.predict("u", None)
     assert result.alias == "champion"
     assert result.fallback_reason is FallbackReason.UNKNOWN_ALIAS
+
+
+@pytest.mark.parametrize("failure", ["resolve", "load"])
+def test_previously_loaded_alias_stays_stale_on_failure(failure: str) -> None:
+    router, _, registry = make_router(FakeEvaluator({"challenger": 100}), logger=None)
+    if failure == "resolve":
+        registry.remove("challenger")
+    else:
+        registry.move("challenger", "9")
+        registry.load_failures.add("9")
+    with capture_logs() as logs:
+        router.refresh()
+    failures = [entry for entry in logs if entry["event"] == "alias_refresh_failed"]
+    assert [entry["stale"] for entry in failures] == [True]
+    result = router.predict("u", None)
+    assert (result.alias, result.model_version, result.source) == (
+        "challenger",
+        "2",
+        RouteSource.FLAG,
+    )
+    registry.load_failures.clear()
+    registry.move("challenger", "5")
+    router.refresh()
+    assert router.predict("u", None).model_version == "5"
 
 
 def test_non_default_failure_on_first_refresh_still_ready() -> None:
@@ -294,3 +324,88 @@ def test_concurrent_predict_during_refresh() -> None:
     assert errors == []
     assert len(results) == 8 * 300
     assert set(results) <= valid_pairs
+
+
+def test_model_failure_is_wrapped_with_context() -> None:
+    router, _, _ = make_router(FakeEvaluator({"challenger": 100}))
+    with pytest.raises(PredictionError) as excinfo:
+        router.predict("u", "explode")
+    assert (excinfo.value.alias, excinfo.value.model_version) == ("challenger", "2")
+    assert isinstance(excinfo.value.__cause__, RuntimeError)
+
+
+def test_routed_prediction_log_is_debug_level() -> None:
+    router, _, _ = make_router(logger=None)
+    with capture_logs() as logs:
+        router.predict("u", None)
+    assert [e["log_level"] for e in logs if e["event"] == "routed_prediction"] == ["debug"]
+
+
+@pytest.mark.parametrize(
+    ("evaluator_kwargs", "expected_exposure"),
+    [
+        ({}, True),
+        ({"in_experiment": False}, False),
+        ({"experiment_id": None}, False),
+        ({"enabled": False}, False),
+        ({"value_override": "nonexistent"}, False),
+        ({"value_override": "{broken"}, False),
+        ({"error": RuntimeError("down")}, False),
+        ({"variant_override": "social"}, False),
+    ],
+)
+def test_exposure_only_for_served_assigned_variant(
+    evaluator_kwargs: dict[str, Any], expected_exposure: bool
+) -> None:
+    recorder = FakeExposureRecorder()
+    evaluator = FakeEvaluator({"challenger": 100}, **evaluator_kwargs)
+    router, _, _ = make_router(evaluator, recorder=recorder)
+    result = router.predict("user-1", None, traits={"plan": "pro"})
+    assert result.exposure_recorded is expected_exposure
+    expected_calls = [("routing", "user-1", "challenger", 7, {"plan": "pro"})]
+    assert recorder.calls == (expected_calls if expected_exposure else [])
+
+
+def test_variant_missing_records_nothing() -> None:
+    recorder = FakeExposureRecorder()
+    evaluator = FakeEvaluator({"challenger": 100})
+    evaluator.evaluate = lambda *_: FlagDecisionNoVariant  # type: ignore[method-assign,assignment]  # test stub
+    router, _, _ = make_router(evaluator, recorder=recorder)
+    assert router.predict("u", None).exposure_recorded is False
+    assert recorder.calls == []
+
+
+def test_fallback_in_experiment_records_nothing() -> None:
+    recorder = FakeExposureRecorder()
+    evaluator = FakeEvaluator({"challenger": 100}, value_override="gone", in_experiment=True)
+    router, _, _ = make_router(evaluator, recorder=recorder)
+    result = router.predict("u", None)
+    assert result.source is RouteSource.FALLBACK
+    assert result.in_experiment is True
+    assert recorder.calls == []
+
+
+def test_no_recorder_means_no_exposure() -> None:
+    router, _, _ = make_router(FakeEvaluator({"challenger": 100}))
+    assert router.predict("u", None).exposure_recorded is False
+
+
+def test_recorder_failure_does_not_break_prediction() -> None:
+    recorder = FakeExposureRecorder(error=RuntimeError("events down"))
+    router, _, _ = make_router(FakeEvaluator({"challenger": 100}), recorder=recorder, logger=None)
+    with capture_logs() as logs:
+        result = router.predict("user@example.com", None)
+    assert result.alias == "challenger"
+    assert result.exposure_recorded is False
+    warning = next(e for e in logs if e["event"] == "exposure_recording_failed")
+    assert warning["log_level"] == "warning"
+    assert warning["identity_hash"] == identity_hash("user@example.com")
+    assert "user@example.com" not in repr(logs)
+
+
+def test_prediction_failure_records_nothing() -> None:
+    recorder = FakeExposureRecorder()
+    router, _, _ = make_router(FakeEvaluator({"challenger": 100}), recorder=recorder)
+    with pytest.raises(PredictionError):
+        router.predict("u", "explode")
+    assert recorder.calls == []
