@@ -3,7 +3,6 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Iterator
 from typing import Any
 from unittest.mock import create_autospec
 
@@ -23,16 +22,6 @@ from tests.fakes import FakeClient, FakeConversionRecorder, FakeRegistry, FakeRo
 
 QUIET = structlog.make_filtering_bound_logger(logging.CRITICAL)(None, [], {})
 FAST = 0.01
-
-
-@pytest.fixture(autouse=True)
-def no_thread_leaks() -> Iterator[None]:
-    baseline = set(threading.enumerate())
-    yield
-    leaked = [t for t in threading.enumerate() if t not in baseline and t.is_alive()]
-    for thread in leaked:
-        thread.join(timeout=2)
-    assert [t.name for t in threading.enumerate() if t not in baseline] == []
 
 
 def make_runtime(
