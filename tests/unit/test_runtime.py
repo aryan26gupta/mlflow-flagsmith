@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 from unittest.mock import create_autospec
 
@@ -18,7 +19,7 @@ from mlflow_flagsmith.conversions import ConversionStats, ConversionTracker
 from mlflow_flagsmith.errors import RuntimeLifecycleError, RuntimeStartupError
 from mlflow_flagsmith.router import FlagRoutedModel
 from mlflow_flagsmith.runtime import RouterRuntime, RuntimeStats
-from tests.fakes import FakeClient, FakeConversionRecorder, FakeRegistry, FakeRouter
+from tests.fakes import FakeClient, FakeClock, FakeConversionRecorder, FakeRegistry, FakeRouter
 
 QUIET = structlog.make_filtering_bound_logger(logging.CRITICAL)(None, [], {})
 FAST = 0.01
@@ -33,6 +34,7 @@ def make_runtime(
     events_enabled: bool = True,
     logger: Any = QUIET,
     with_client: bool = True,
+    clock: Callable[[], float] | None = None,
 ) -> tuple[RouterRuntime, FakeRouter, FakeClient, FakeConversionRecorder]:
     router = router or FakeRouter()
     client = client or FakeClient()
@@ -46,6 +48,7 @@ def make_runtime(
         shutdown_timeout_seconds=5,
         events_enabled=events_enabled,
         logger=logger,
+        **({"clock": clock} if clock else {}),
     )
     return runtime, router, client, recorder
 
@@ -169,17 +172,13 @@ def test_close_ordering_is_tracker_then_refresher_then_client() -> None:
     assert log.count("client_close") == 1
 
 
-def test_close_uses_default_and_explicit_timeouts() -> None:
-    runtime, _, client, _ = make_runtime()
+@pytest.mark.parametrize(("timeout", "expected"), [(None, 5), (1.5, 1.5)])
+def test_close_uses_default_and_explicit_budget(timeout: float | None, expected: float) -> None:
+    runtime, _, client, _ = make_runtime(clock=FakeClock(0.0))  # no time passes
     runtime.start()
-    runtime.close()
-    runtime.close(timeout=99)
-    [default_budget] = client.close_calls
-    assert 4.5 < default_budget <= 5
-    other, _, other_client, _ = make_runtime()
-    other.close(timeout=1.5)
-    [explicit_budget] = other_client.close_calls
-    assert 1.0 < explicit_budget <= 1.5
+    runtime.close(timeout=timeout)
+    runtime.close(timeout=99)  # already closed: ignored
+    assert client.close_calls == [expected]
 
 
 def test_close_is_idempotent_and_works_without_start() -> None:
@@ -190,27 +189,41 @@ def test_close_is_idempotent_and_works_without_start() -> None:
 
 
 def test_concurrent_close_closes_once_and_waits_for_completion() -> None:
-    gate = threading.Event()
-    client = FakeClient(on_close=lambda: gate.wait(timeout=2))
+    """Every concurrent closer must block until the one doing the work has finished."""
+    entered, gate, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def on_close() -> None:
+        entered.set()
+        gate.wait(timeout=5)
+        finished.set()
+
+    client = FakeClient(on_close=on_close)
     runtime, _, _, _ = make_runtime(client=client, interval=FAST)
     runtime.start()
     count = 8
-    barrier = threading.Barrier(count)
-    returned_after_close: list[bool] = []
+    about_to_close = threading.Barrier(count + 1)  # closers plus this thread
+    returned: list[bool] = []  # finished.is_set() at the moment each close() returned
+    returned_lock = threading.Lock()
 
     def closer() -> None:
-        barrier.wait(timeout=2)
+        about_to_close.wait(timeout=5)
         runtime.close()
-        returned_after_close.append(len(client.close_calls) == 1 and gate.is_set())
+        with returned_lock:
+            returned.append(finished.is_set())
 
     pool = [threading.Thread(target=closer, name=f"closer-{i}") for i in range(count)]
     for thread in pool:
         thread.start()
+    about_to_close.wait(timeout=5)
+    assert entered.wait(timeout=5)  # one closer is inside client.close(), parked on the gate
+    time.sleep(0.2)  # give the other closers ample time to (wrongly) return early
+    with returned_lock:
+        assert returned == [], "a closer returned before shutdown had finished"
     gate.set()
     for thread in pool:
         thread.join(timeout=5)
+    assert returned == [True] * count
     assert len(client.close_calls) == 1
-    assert returned_after_close == [True] * count
 
 
 def test_tracking_after_close_returns_false() -> None:
@@ -246,35 +259,33 @@ def test_refresher_join_timeout_logs_warning_and_still_closes_client() -> None:
         release.set()
 
 
-def test_close_shares_one_budget_between_join_and_flush() -> None:
+@pytest.mark.parametrize(
+    ("elapsed_in_join", "expected_flush_budget"),
+    [
+        (0.0, 1.0),  # join was instant: the flush gets the whole budget
+        (0.4, 0.6),  # the flush gets exactly what the join left over
+        (0.9, runtime_module._MIN_FLUSH_SECONDS),  # leftover 0.1 < floor
+        (50.0, runtime_module._MIN_FLUSH_SECONDS),  # budget long gone: floor, never negative
+    ],
+)
+def test_close_shares_one_budget_between_join_and_flush(
+    elapsed_in_join: float, expected_flush_budget: float
+) -> None:
+    """The clock is scripted (read 1: deadline, read 2: after the join), so no real waiting."""
+    clock = FakeClock(0.0, elapsed_in_join)
     release = threading.Event()
     router = FakeRouter(block=release)
-    runtime, _, client, _ = make_runtime(router, interval=FAST)
+    runtime, _, client, _ = make_runtime(router, interval=FAST, clock=clock)
     runtime.start()
     assert router.entered.wait(timeout=2)
-    threading.Timer(0.2, release.set).start()
-    started = time.monotonic()
+    # Unblock the refresher only once close() is running (it reads the clock first).
+    unblocker = threading.Thread(
+        target=lambda: (clock.first_read.wait(timeout=5), release.set()), name="unblocker"
+    )
+    unblocker.start()
     runtime.close(timeout=1.0)
-    elapsed = time.monotonic() - started
-    [flush_budget] = client.close_calls
-    assert elapsed < 0.6  # the join ended when the refresher unblocked, not at the budget
-    assert runtime_module._MIN_FLUSH_SECONDS < flush_budget < 1.0 - 0.1
-    assert flush_budget + elapsed == pytest.approx(1.0, abs=0.1)
-
-
-def test_flush_gets_the_floor_when_the_refresher_uses_the_whole_budget() -> None:
-    release = threading.Event()
-    router = FakeRouter(block=release)
-    runtime, _, client, _ = make_runtime(router, interval=FAST)
-    runtime.start()
-    assert router.entered.wait(timeout=2)
-    try:
-        started = time.monotonic()
-        runtime.close(timeout=0.2)
-        assert time.monotonic() - started < 0.2 + 0.3
-        assert client.close_calls == [runtime_module._MIN_FLUSH_SECONDS]
-    finally:
-        release.set()
+    unblocker.join(timeout=5)
+    assert client.close_calls == [pytest.approx(expected_flush_budget)]
 
 
 def test_client_close_failure_is_logged_not_raised() -> None:

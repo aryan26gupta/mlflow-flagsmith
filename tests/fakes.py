@@ -239,3 +239,23 @@ class FakeClient:
             self.on_close()
         if self.error is not None:
             raise self.error
+
+
+class FakeClock:
+    """A clock that returns scripted readings (the last one repeats) and signals the first read.
+
+    Lets a test decide exactly how much "time" passed between two reads without sleeping.
+    """
+
+    def __init__(self, *readings: float) -> None:
+        self._readings = list(readings) or [0.0]
+        self._index = 0
+        self._lock = threading.Lock()
+        self.first_read = threading.Event()
+
+    def __call__(self) -> float:
+        with self._lock:
+            value = self._readings[min(self._index, len(self._readings) - 1)]
+            self._index += 1
+        self.first_read.set()
+        return value
