@@ -121,6 +121,10 @@ class FlagsmithAdminPort(Protocol):
     ``environment_key`` is the client-side environment key used in admin URLs.
     """
 
+    def close(self) -> None:
+        """Release any underlying connection resources."""
+        ...
+
     def get_environment(self, environment_key: str) -> EnvironmentInfo:
         """Return the environment; raises ``FlagsmithNotFoundError`` if unknown."""
         ...

@@ -53,6 +53,9 @@ class FakeAdmin:
         self.fail_on: dict[str, Exception] = {}
         self._ids = 100
 
+    def close(self) -> None:
+        self.calls.append("close")
+
     # -- helpers --------------------------------------------------------------
 
     def _next_id(self) -> int:
