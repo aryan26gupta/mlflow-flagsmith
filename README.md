@@ -56,8 +56,8 @@ with RouterRuntime.from_settings(settings) as runtime:
 - A single background thread re-resolves aliases every `alias_refresh_interval_seconds`.
 - **`close()` must run at shutdown** (the context manager does it). It refuses new
   conversions, stops the refresher, then closes the Flagsmith client, which flushes its
-  event buffer. Without it, buffered exposures and conversions are lost and the
-  non-daemon refresher thread keeps the process alive. `close()` is idempotent and
+  event buffer. Without it, buffered exposures and conversions are lost. (The
+  refresher is a daemon thread, so a forgotten `close()` does not hang interpreter exit.) `close()` is idempotent and
   thread-safe.
 
 ## Tracking conversions

@@ -68,12 +68,15 @@ class RuntimeStats:
 class RouterRuntime:
     """Owns the router, conversion tracking, the background refresher and the client.
 
-    Ownership (goroutine-style): the runtime owns exactly one non-daemon refresher
-    thread, created in ``start`` and joined in ``close``. Because it is non-daemon, a
-    process that never calls ``close`` will not exit while a refresh is in flight;
-    always close (or use the context manager). It also owns the ``client`` it was given:
-    ``close`` flushes and closes it, so events still buffered at shutdown are lost
-    unless ``close`` runs.
+    Ownership (goroutine-style): the runtime owns exactly one daemon refresher thread,
+    created in ``start`` and joined in ``close``. It is a daemon on purpose: a non-daemon
+    thread would be joined by ``threading._shutdown`` before ``atexit`` handlers run, and
+    the loop only ends on ``close``, so forgetting ``close`` would hang interpreter exit
+    forever. Refreshes are read-only, so being killed at exit is harmless.
+
+    The runtime also owns the ``client`` it was given. ``close`` (or leaving the context
+    manager) is still required: it flushes the Flagsmith client, and events still
+    buffered at exit (exposures, conversions) are lost if it never runs.
 
     ``start`` runs the first refresh synchronously and raises ``RuntimeStartupError`` if
     it fails, so a server fails fast instead of serving as not-ready forever. A failed
@@ -197,7 +200,7 @@ class RouterRuntime:
                     reason="events are disabled; track_conversion will return False",
                 )
             self._thread = threading.Thread(
-                target=self._refresh_loop, name="mlflow-flagsmith-refresher", daemon=False
+                target=self._refresh_loop, name="mlflow-flagsmith-refresher", daemon=True
             )
             self._thread.start()
             with self._state_lock:

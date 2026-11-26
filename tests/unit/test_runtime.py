@@ -86,6 +86,13 @@ def test_start_refreshes_synchronously_and_becomes_ready() -> None:
     assert runtime.ready is False
 
 
+def test_refresher_thread_is_a_daemon() -> None:
+    runtime, _, _, _ = make_runtime()
+    with runtime:
+        [thread] = [t for t in threading.enumerate() if t.name == "mlflow-flagsmith-refresher"]
+        assert thread.daemon is True
+
+
 def test_background_refresh_runs_repeatedly() -> None:
     runtime, router, _, _ = make_runtime(interval=FAST)
     reached = router.expect_refreshes(4)
