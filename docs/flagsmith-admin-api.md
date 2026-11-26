@@ -59,11 +59,11 @@ from errors and logs.
 
 | Mode | `warehouse_type` | `config` | Effect on a self-hosted server |
 | --- | --- | --- | --- |
-| Flagsmith database (**required**) | `postgres` | `{"source": "flagsmith_database"}` | The SDK events endpoint (`POST {api}/events`) exists and stores events. |
+| Flagsmith database (**required**) | `postgres` | `{"source": "flagsmith_database"}` | The SDK events endpoint (`POST /api/v1/events`) exists and stores events. |
 | Managed ClickHouse | `flagsmith` | n/a | The self-hosted events endpoint answers **404**; SDK events are dropped without any error. |
 
 `warehouse ensure` and `doctor` share one module (`mlflow_flagsmith.warehouse`) that detects a missing, wrong-type or
 wrong-config connection, fixes it (`POST` or `PATCH`) and then calls the test endpoint, which must report `connected`.
 
-The SDK `events_api_url` must be the API base ending in `/api/`, not `/api/v1/`; the SDK appends `v1/analytics/...`
-itself. `doctor` warns when it does not match.
+The SDK `events_api_url` must be the API base ending in `/api/`, not `/api/v1/`; the SDK appends the `v1/...`
+path itself. `doctor` warns when it does not match.

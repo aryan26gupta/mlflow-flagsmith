@@ -99,6 +99,51 @@ All settings are environment variables prefixed `MLFLOW_FLAGSMITH_`.
 | `EVENTS_FLUSH_INTERVAL_SECONDS` | `10` | SDK event batch interval. |
 | `MLFLOW_TRACKING_URI` | MLflow default | Becomes the process-wide MLflow tracking URI. |
 
+## Syncing aliases to Flagsmith
+
+The `mlflow-flagsmith` CLI keeps the Flagsmith multivariate flag in step with your MLflow registry aliases, manages
+the experiment on that flag, and checks the setup. **Every mutating command is a dry run by default**: it prints the
+plan and changes nothing until you add `--apply`.
+
+```sh
+export MLFLOW_FLAGSMITH_ADMIN_API_URL=http://localhost:8000/api/v1/
+export MLFLOW_FLAGSMITH_ADMIN_API_KEY=...        # organisation master API key
+export MLFLOW_FLAGSMITH_ENVIRONMENT_KEY=...      # Flagsmith environment key
+export MLFLOW_FLAGSMITH_PROJECT_ID=1
+export MLFLOW_FLAGSMITH_MODEL_NAME=sentiment-classifier
+export MLFLOW_FLAGSMITH_FLAG_KEY=sentiment-routing
+export MLFLOW_FLAGSMITH_MLFLOW_TRACKING_URI=sqlite:///mlflow.db
+
+mlflow-flagsmith warehouse ensure --apply          # Flagsmith database mode, verified `connected`
+mlflow-flagsmith sync --weights challenger=20      # plan; add --apply to execute
+mlflow-flagsmith experiment create --metric-event thumbs_up --apply
+mlflow-flagsmith experiment start --apply
+mlflow-flagsmith experiment status
+mlflow-flagsmith experiment complete --decision control --apply
+mlflow-flagsmith doctor                            # read-only checks
+```
+
+- **`sync`** creates the feature (control value = default alias), one variant per registry alias (key = value =
+  alias) and sets the weights. `--weights challenger=20,social=10` sets percentages; the control alias gets the
+  remainder and aliases you omit keep their current allocation. An alias that exists in Flagsmith but not in the
+  registry is reported and only deleted with `--prune`. `--enable` turns the flag on.
+- **Experiments**: `sync` refuses (exit 2) to change weights while an experiment on the flag is running or paused,
+  because Flagsmith will not stop you and doing so invalidates the results.
+- **`--output json`** gives machine-readable output. **Exit codes**: `0` nothing to do or applied, `1` error or failed
+  checks, `2` blocked, `3` a dry run found changes to apply.
+- **Credentials** come from the environment only (`MLFLOW_FLAGSMITH_ADMIN_API_KEY`, optional
+  `MLFLOW_FLAGSMITH_ADMIN_USER_TOKEN` with `--auth token`); they are never accepted as flags or logged.
+
+> **Warehouse mode matters.** Use the *Flagsmith database* mode (`postgres` with
+> `{"source": "flagsmith_database"}`). The `flagsmith` (managed ClickHouse) type makes a self-hosted server's events
+> endpoint return 404, so exposures and conversions are **silently dropped**. `warehouse ensure` and `doctor` detect
+> and fix this, and `doctor` also checks that `EVENTS_API_URL` ends in `/api/` rather than `/api/v1/`.
+
+Admin settings (prefix `MLFLOW_FLAGSMITH_`): `ADMIN_API_URL`, `ADMIN_API_KEY`, `ADMIN_USER_TOKEN`, `ENVIRONMENT_KEY`,
+`PROJECT_ID`, `ADMIN_TIMEOUT_SECONDS` (default `10`), plus `MODEL_NAME`, `FLAG_KEY`, `DEFAULT_ALIAS`, `ALIASES`,
+`MLFLOW_TRACKING_URI` and `EVENTS_API_URL` as above. Every setting can also be given as a flag except credentials.
+Endpoint details: [docs/flagsmith-admin-api.md](docs/flagsmith-admin-api.md).
+
 ## Development
 
 Requires [uv](https://docs.astral.sh/uv/) (Python 3.12 is pinned; 3.10+ is supported).
