@@ -9,6 +9,7 @@ from flagsmith import EventProcessorConfig, Flagsmith
 from flagsmith.models import DefaultFlag, ExperimentMetadata, Flag, Flags
 
 from mlflow_flagsmith.adapters.flagsmith import (
+    FlagsmithConversionRecorder,
     FlagsmithEvaluator,
     FlagsmithExposureRecorder,
     build_flagsmith_client,
@@ -152,3 +153,39 @@ def test_build_client_kwargs(
     else:
         assert isinstance(config, EventProcessorConfig)
         assert config.events_api_url == expected_config
+
+
+@pytest.mark.parametrize(
+    ("value", "metadata", "expected_metadata"),
+    [
+        (None, None, None),
+        (1, {"model": "challenger", "n": 2}, {"model": "challenger", "n": 2}),
+        (0.5, {}, {}),
+        (True, {"ok": True}, {"ok": True}),
+        ("positive", None, None),
+    ],
+)
+def test_conversion_recorder_calls_track_event_with_exact_kwargs(
+    value: Any, metadata: Any, expected_metadata: Any
+) -> None:
+    client = create_autospec(Flagsmith, instance=True)
+    FlagsmithConversionRecorder(client).record_conversion("purchase", "user-1", value, metadata)
+    client.track_event.assert_called_once_with(
+        event="purchase", identifier="user-1", value=value, metadata=expected_metadata
+    )
+
+
+def test_conversion_recorder_copies_metadata() -> None:
+    client = create_autospec(Flagsmith, instance=True)
+    metadata = {"a": 1}
+    FlagsmithConversionRecorder(client).record_conversion("e", "u", None, metadata)
+    sent = client.track_event.call_args.kwargs["metadata"]
+    assert sent == metadata
+    assert sent is not metadata
+
+
+def test_conversion_recorder_propagates_sdk_errors() -> None:
+    client = create_autospec(Flagsmith, instance=True)
+    client.track_event.side_effect = ValueError("Events must be enabled to track events.")
+    with pytest.raises(ValueError, match="Events must be enabled"):
+        FlagsmithConversionRecorder(client).record_conversion("e", "u", None, None)

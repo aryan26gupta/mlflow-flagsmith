@@ -8,6 +8,14 @@ from typing import Any, Protocol
 
 TraitValue = str | int | float | bool | None
 
+ConversionValue = str | int | float | bool
+"""Value of a conversion event; matches what ``Flagsmith.track_event`` accepts."""
+
+MetadataValue = str | int | float | bool
+"""A scalar JSON value. Metadata is kept flat on purpose: it is stored as text in the
+results warehouse, has a small size cap server-side, and nested structures would make
+every sink (Flagsmith today, others later) decide how to flatten them."""
+
 
 @dataclass(frozen=True)
 class FlagDecision:
@@ -45,6 +53,24 @@ class ExposureRecorder(Protocol):
         traits: Mapping[str, TraitValue] | None,
     ) -> None:
         """Record one exposure."""
+        ...
+
+
+class ConversionRecorder(Protocol):
+    """Records an outcome (conversion) event for an identity.
+
+    Implementations may raise; ``ConversionTracker`` is responsible for keeping
+    failures out of the serving path.
+    """
+
+    def record_conversion(
+        self,
+        event: str,
+        identifier: str,
+        value: ConversionValue | None,
+        metadata: Mapping[str, MetadataValue] | None,
+    ) -> None:
+        """Record one conversion event."""
         ...
 
 

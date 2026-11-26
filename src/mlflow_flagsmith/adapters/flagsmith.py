@@ -1,4 +1,4 @@
-"""Flagsmith-backed implementations of the ``FlagEvaluator`` and ``ExposureRecorder`` ports."""
+"""Flagsmith-backed implementations of the evaluator, exposure and conversion ports."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from flagsmith import EventProcessorConfig, Flagsmith
 from flagsmith.models import DefaultFlag, Flag
 
 from mlflow_flagsmith.config import RouterSettings
-from mlflow_flagsmith.ports import FlagDecision, TraitValue
+from mlflow_flagsmith.ports import ConversionValue, FlagDecision, MetadataValue, TraitValue
 
 
 class FlagsmithEvaluator:
@@ -58,6 +58,34 @@ class FlagsmithExposureRecorder:
             value=variant_key,
             traits=traits,
             metadata={"experiment_id": experiment_id},
+        )
+
+
+class FlagsmithConversionRecorder:
+    """Records conversion events through a caller-owned ``Flagsmith`` client.
+
+    The client must have events enabled, otherwise ``track_event`` raises
+    ``ValueError``. Delivery is buffered, batched and retried by the SDK's own event
+    processor; this adapter adds no queue of its own. The client is flushed by
+    ``client.close()``, which the caller must run at shutdown.
+    """
+
+    def __init__(self, client: Flagsmith) -> None:
+        self._client = client
+
+    def record_conversion(
+        self,
+        event: str,
+        identifier: str,
+        value: ConversionValue | None,
+        metadata: Mapping[str, MetadataValue] | None,
+    ) -> None:
+        """Send one event named ``event`` for ``identifier``."""
+        self._client.track_event(
+            event=event,
+            identifier=identifier,
+            value=value,
+            metadata=dict(metadata) if metadata is not None else None,
         )
 
 
