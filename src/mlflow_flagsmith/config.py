@@ -178,3 +178,13 @@ class AdminSettings(BaseSettings):
         if missing:
             joined = ", ".join(f"MLFLOW_FLAGSMITH_{name.upper()}" for name in missing)
             raise ConfigurationError(f"missing required setting(s): {joined}")
+
+    def model_and_flag(self) -> tuple[str, str]:
+        """Return ``(model_name, flag_key)``, raising ``ConfigurationError`` if either is unset."""
+        self.require("model_name", "flag_key")
+        return str(self.model_name), str(self.flag_key)
+
+    def project(self) -> int:
+        """Return ``project_id``, raising ``ConfigurationError`` if unset."""
+        self.require("project_id")
+        return int(self.project_id or 0)

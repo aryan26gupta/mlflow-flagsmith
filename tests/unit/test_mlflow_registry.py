@@ -47,3 +47,22 @@ def test_default_client_is_created_lazily_from_mlflow() -> None:
     with mock.patch("mlflow_flagsmith.adapters.mlflow_registry.MlflowClient") as constructor:
         MlflowModelRegistry()
     constructor.assert_called_once_with()
+
+
+def test_read_aliases_returns_alias_version_strings() -> None:
+    from mlflow_flagsmith.adapters.mlflow_registry import MlflowAliasReader
+
+    client = create_autospec(MlflowClient, instance=True)
+    client.get_registered_model.return_value = mock.Mock(aliases={"champion": 1, "social": "3"})
+    assert MlflowAliasReader(client).read_aliases("m") == {"champion": "1", "social": "3"}
+    client.get_registered_model.assert_called_once_with("m")
+
+
+def test_read_aliases_wraps_mlflow_error() -> None:
+    from mlflow_flagsmith.adapters.mlflow_registry import MlflowAliasReader
+    from mlflow_flagsmith.errors import RegistryReadError
+
+    client = create_autospec(MlflowClient, instance=True)
+    client.get_registered_model.side_effect = MlflowException("RESOURCE_DOES_NOT_EXIST")
+    with pytest.raises(RegistryReadError, match="'m'"):
+        MlflowAliasReader(client).read_aliases("m")

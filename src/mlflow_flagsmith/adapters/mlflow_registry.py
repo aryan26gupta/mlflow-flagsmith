@@ -6,7 +6,7 @@ import mlflow.pyfunc
 from mlflow import MlflowClient
 from mlflow.exceptions import MlflowException
 
-from mlflow_flagsmith.errors import AliasNotFoundError, ModelLoadError
+from mlflow_flagsmith.errors import AliasNotFoundError, ModelLoadError, RegistryReadError
 from mlflow_flagsmith.ports import Predictor
 
 
@@ -33,3 +33,18 @@ class MlflowModelRegistry:
         except Exception as err:
             raise ModelLoadError(f"cannot load {uri}: {err}") from err
         return model
+
+
+class MlflowAliasReader:
+    """Reads a registered model's aliases (``RegistryAliasReader`` port)."""
+
+    def __init__(self, client: MlflowClient | None = None) -> None:
+        self._client = client or MlflowClient()
+
+    def read_aliases(self, model_name: str) -> dict[str, str]:
+        """Return ``{alias: version}`` for ``model_name``."""
+        try:
+            model = self._client.get_registered_model(model_name)
+        except MlflowException as err:
+            raise RegistryReadError(f"cannot read registered model {model_name!r}: {err}") from err
+        return {alias: str(version) for alias, version in model.aliases.items()}
