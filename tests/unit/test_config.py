@@ -1,0 +1,84 @@
+from __future__ import annotations
+
+import pytest
+from pydantic import ValidationError
+
+from mlflow_flagsmith.config import RouterSettings
+
+BASE_ENV = {
+    "MLFLOW_FLAGSMITH_FLAGSMITH_ENVIRONMENT_KEY": "ser.super-secret-key",
+    "MLFLOW_FLAGSMITH_MODEL_NAME": "sentiment-classifier",
+    "MLFLOW_FLAGSMITH_FLAG_KEY": "sentiment-routing",
+    "MLFLOW_FLAGSMITH_ALIASES": "champion,challenger,social",
+}
+
+
+@pytest.fixture
+def env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
+    for key, value in BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    return monkeypatch
+
+
+def test_defaults(env: pytest.MonkeyPatch) -> None:
+    settings = RouterSettings()  # type: ignore[call-arg]  # fields come from the environment
+    assert settings.aliases == ["champion", "challenger", "social"]
+    assert settings.default_alias == "champion"
+    assert settings.enable_events is True
+    assert settings.enable_local_evaluation is True
+    assert settings.environment_refresh_interval_seconds == 60
+    assert settings.flagsmith_api_url is None
+    assert settings.events_api_url is None
+    assert settings.mlflow_tracking_uri is None
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("champion,challenger", ["champion", "challenger"]),
+        (" champion , challenger ,", ["champion", "challenger"]),
+        ('["champion", "social"]', ["champion", "social"]),
+    ],
+)
+def test_alias_parsing(env: pytest.MonkeyPatch, raw: str, expected: list[str]) -> None:
+    env.setenv("MLFLOW_FLAGSMITH_ALIASES", raw)
+    assert RouterSettings().aliases == expected  # type: ignore[call-arg]  # env-provided
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"ALIASES": ""}, "aliases must not be empty"),
+        ({"ALIASES": "champion,champion"}, "unique"),
+        ({"ALIASES": "challenger,social"}, "default_alias"),
+        ({"ALIASES": '["champion", '}, "valid JSON"),
+        ({"ALIASES": '["champion", " "]'}, "blank"),
+        ({"ENVIRONMENT_REFRESH_INTERVAL_SECONDS": "0"}, "greater than 0"),
+        ({"ENVIRONMENT_REFRESH_INTERVAL_SECONDS": "-3"}, "greater than 0"),
+        ({"FLAGSMITH_ENVIRONMENT_KEY": "   "}, "must not be blank"),
+        ({"MODEL_NAME": ""}, "model_name"),
+        ({"FLAG_KEY": ""}, "flag_key"),
+    ],
+)
+def test_validation_errors(env: pytest.MonkeyPatch, overrides: dict[str, str], message: str) -> None:
+    for key, value in overrides.items():
+        env.setenv(f"MLFLOW_FLAGSMITH_{key}", value)
+    with pytest.raises(ValidationError, match=message):
+        RouterSettings()  # type: ignore[call-arg]  # env-provided
+
+
+def test_missing_required_fields(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in BASE_ENV:
+        monkeypatch.delenv(key, raising=False)
+    with pytest.raises(ValidationError) as excinfo:
+        RouterSettings(_env_file=None)  # type: ignore[call-arg]  # intentionally missing
+    missing = {err["loc"][0] for err in excinfo.value.errors()}
+    assert missing == {"flagsmith_environment_key", "model_name", "flag_key", "aliases"}
+
+
+def test_secret_not_in_repr_or_str(env: pytest.MonkeyPatch) -> None:
+    settings = RouterSettings()  # type: ignore[call-arg]  # env-provided
+    assert "super-secret" not in repr(settings)
+    assert "super-secret" not in str(settings)
+    assert "super-secret" not in settings.model_dump_json()
+    assert settings.flagsmith_environment_key.get_secret_value() == "ser.super-secret-key"
