@@ -180,6 +180,18 @@ def test_conversion_recorder_calls_track_event_with_exact_kwargs(
     )
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(True, 1), (False, 0), (1, 1), (0, 0), (1.5, 1.5), ("x", "x"), ("true", "true"), (None, None)],
+)
+def test_conversion_recorder_sends_bools_as_numbers(value: Any, expected: Any) -> None:
+    client = create_autospec(Flagsmith, instance=True)
+    FlagsmithConversionRecorder(client).record_conversion("e", "u", value, None)
+    sent = client.track_event.call_args.kwargs["value"]
+    assert sent == expected
+    assert type(sent) is type(expected)
+
+
 def test_conversion_recorder_copies_metadata() -> None:
     client = create_autospec(Flagsmith, instance=True)
     metadata = {"a": 1}

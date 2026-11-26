@@ -78,7 +78,7 @@ Flagsmith Experimentation.
   or when `MLFLOW_FLAGSMITH_ENABLE_EVENTS=false` (one warning at startup).
 - `runtime.stats` returns frozen counters (`accepted`, `failed`, `dropped`, refresh counts).
 - Flagsmith stores `value` as text and reads it as a number for `sum`/`mean` metrics, so
-  send `1`/`0` rather than `True`/`False` if you want a mean rate.
+  the Flagsmith adapter sends a `bool` value as `1`/`0` (otherwise `True` would aggregate as 0).
 
 ## Configuration
 

@@ -80,13 +80,25 @@ class FlagsmithConversionRecorder:
         value: ConversionValue | None,
         metadata: Mapping[str, MetadataValue] | None,
     ) -> None:
-        """Send one event named ``event`` for ``identifier``."""
+        """Send one event named ``event`` for ``identifier``.
+
+        A ``bool`` value is sent as ``1``/``0``: Flagsmith stores ``value`` as text and
+        casts it to a number for sum/mean metrics, so ``True`` (stored as ``"true"``)
+        would aggregate as 0.
+        """
         self._client.track_event(
             event=event,
             identifier=identifier,
-            value=value,
+            value=_numeric_bool(value),
             metadata=dict(metadata) if metadata is not None else None,
         )
+
+
+def _numeric_bool(value: ConversionValue | None) -> ConversionValue | None:
+    # bool must be checked as such: isinstance(True, int) is True.
+    if isinstance(value, bool):
+        return int(value)
+    return value
 
 
 def _to_decision(flag: Flag | DefaultFlag) -> FlagDecision:
