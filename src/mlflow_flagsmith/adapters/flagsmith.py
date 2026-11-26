@@ -1,4 +1,4 @@
-"""Flagsmith-backed implementations of the ``FlagEvaluator`` and ``ExposureRecorder`` ports."""
+"""Flagsmith-backed implementations of the evaluator, exposure and conversion ports."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from flagsmith import EventProcessorConfig, Flagsmith
 from flagsmith.models import DefaultFlag, Flag
 
 from mlflow_flagsmith.config import RouterSettings
-from mlflow_flagsmith.ports import FlagDecision, TraitValue
+from mlflow_flagsmith.ports import ConversionValue, FlagDecision, MetadataValue, TraitValue
 
 
 class FlagsmithEvaluator:
@@ -61,6 +61,46 @@ class FlagsmithExposureRecorder:
         )
 
 
+class FlagsmithConversionRecorder:
+    """Records conversion events through a caller-owned ``Flagsmith`` client.
+
+    The client must have events enabled, otherwise ``track_event`` raises
+    ``ValueError``. Delivery is buffered, batched and retried by the SDK's own event
+    processor; this adapter adds no queue of its own. The client is flushed by
+    ``client.close()``, which the caller must run at shutdown.
+    """
+
+    def __init__(self, client: Flagsmith) -> None:
+        self._client = client
+
+    def record_conversion(
+        self,
+        event: str,
+        identifier: str,
+        value: ConversionValue | None,
+        metadata: Mapping[str, MetadataValue] | None,
+    ) -> None:
+        """Send one event named ``event`` for ``identifier``.
+
+        A ``bool`` value is sent as ``1``/``0``: Flagsmith stores ``value`` as text and
+        casts it to a number for sum/mean metrics, so ``True`` (stored as ``"true"``)
+        would aggregate as 0.
+        """
+        self._client.track_event(
+            event=event,
+            identifier=identifier,
+            value=_numeric_bool(value),
+            metadata=dict(metadata) if metadata is not None else None,
+        )
+
+
+def _numeric_bool(value: ConversionValue | None) -> ConversionValue | None:
+    # bool must be checked as such: isinstance(True, int) is True.
+    if isinstance(value, bool):
+        return int(value)
+    return value
+
+
 def _to_decision(flag: Flag | DefaultFlag) -> FlagDecision:
     if not isinstance(flag, Flag):
         return FlagDecision(
@@ -78,11 +118,7 @@ def _to_decision(flag: Flag | DefaultFlag) -> FlagDecision:
 
 def build_flagsmith_client(settings: RouterSettings) -> Flagsmith:
     """Create a ``Flagsmith`` client from settings. The caller must ``close()`` it."""
-    event_config = (
-        EventProcessorConfig(events_api_url=settings.events_api_url)
-        if settings.enable_events and settings.events_api_url
-        else None
-    )
+    event_config = _event_processor_config(settings) if settings.enable_events else None
     return Flagsmith(
         environment_key=settings.flagsmith_environment_key.get_secret_value(),
         api_url=settings.flagsmith_api_url,
@@ -91,3 +127,13 @@ def build_flagsmith_client(settings: RouterSettings) -> Flagsmith:
         enable_events=settings.enable_events,
         event_processor_config=event_config,
     )
+
+
+def _event_processor_config(settings: RouterSettings) -> EventProcessorConfig:
+    config = EventProcessorConfig(
+        max_buffer_items=settings.events_max_buffer_items,
+        flush_interval_seconds=settings.events_flush_interval_seconds,
+    )
+    if settings.events_api_url:
+        config.events_api_url = settings.events_api_url
+    return config

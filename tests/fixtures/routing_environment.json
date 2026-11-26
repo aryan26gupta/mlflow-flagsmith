@@ -1,0 +1,31 @@
+{
+  "api_key": "test-environment-key",
+  "name": "test",
+  "updated_at": "2026-01-01T00:00:00+00:00",
+  "project": {"segments": []},
+  "identity_overrides": [],
+  "feature_states": [
+    {
+      "featurestate_uuid": "11111111-1111-4111-8111-111111111111",
+      "django_id": 1001,
+      "enabled": true,
+      "feature_state_value": "champion",
+      "feature": {"id": 1, "name": "routing", "type": "MULTIVARIATE"},
+      "metadata": {"experiment": {"id": 7, "name": "routing-experiment", "in_experiment": true}},
+      "multivariate_feature_state_values": [
+        {
+          "id": 1,
+          "mv_fs_value_uuid": "22222222-2222-4222-8222-222222222222",
+          "percentage_allocation": 20,
+          "multivariate_feature_option": {"value": "challenger", "key": "challenger"}
+        },
+        {
+          "id": 2,
+          "mv_fs_value_uuid": "33333333-3333-4333-8333-333333333333",
+          "percentage_allocation": 10,
+          "multivariate_feature_option": {"value": "social", "key": "social"}
+        }
+      ]
+    }
+  ]
+}

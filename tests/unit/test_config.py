@@ -27,6 +27,10 @@ def test_defaults(env: pytest.MonkeyPatch) -> None:
     assert settings.enable_events is True
     assert settings.enable_local_evaluation is True
     assert settings.environment_refresh_interval_seconds == 60
+    assert settings.alias_refresh_interval_seconds == 30
+    assert settings.shutdown_timeout_seconds == 10
+    assert settings.events_max_buffer_items == 1000
+    assert settings.events_flush_interval_seconds == 10
     assert settings.flagsmith_api_url is None
     assert settings.events_api_url is None
     assert settings.mlflow_tracking_uri is None
@@ -55,6 +59,10 @@ def test_alias_parsing(env: pytest.MonkeyPatch, raw: str, expected: list[str]) -
         ({"ALIASES": '["champion", " "]'}, "blank"),
         ({"ENVIRONMENT_REFRESH_INTERVAL_SECONDS": "0"}, "greater than 0"),
         ({"ENVIRONMENT_REFRESH_INTERVAL_SECONDS": "-3"}, "greater than 0"),
+        ({"ALIAS_REFRESH_INTERVAL_SECONDS": "0"}, "greater than 0"),
+        ({"SHUTDOWN_TIMEOUT_SECONDS": "-1"}, "greater than 0"),
+        ({"EVENTS_FLUSH_INTERVAL_SECONDS": "0"}, "greater than 0"),
+        ({"EVENTS_MAX_BUFFER_ITEMS": "0"}, "greater than or equal to 1"),
         ({"FLAGSMITH_ENVIRONMENT_KEY": "   "}, "must not be blank"),
         ({"MODEL_NAME": ""}, "model_name"),
         ({"FLAG_KEY": ""}, "flag_key"),

@@ -6,9 +6,11 @@ from unittest.mock import create_autospec
 
 import pytest
 from flagsmith import EventProcessorConfig, Flagsmith
+from flagsmith.analytics import DEFAULT_EVENT_API_URL
 from flagsmith.models import DefaultFlag, ExperimentMetadata, Flag, Flags
 
 from mlflow_flagsmith.adapters.flagsmith import (
+    FlagsmithConversionRecorder,
     FlagsmithEvaluator,
     FlagsmithExposureRecorder,
     build_flagsmith_client,
@@ -122,7 +124,7 @@ def _settings(**overrides: Any) -> RouterSettings:
 @pytest.mark.parametrize(
     ("overrides", "expected_events", "expected_config"),
     [
-        ({}, True, None),
+        ({}, True, DEFAULT_EVENT_API_URL),
         ({"events_api_url": "https://events.example"}, True, "https://events.example"),
         ({"events_api_url": "https://events.example", "enable_events": False}, False, None),
         ({"enable_events": False}, False, None),
@@ -135,6 +137,8 @@ def test_build_client_kwargs(
         flagsmith_api_url="https://flags.example/api/v1/",
         enable_local_evaluation=False,
         environment_refresh_interval_seconds=12.5,
+        events_max_buffer_items=50,
+        events_flush_interval_seconds=2.5,
         **overrides,
     )
     with mock.patch("mlflow_flagsmith.adapters.flagsmith.Flagsmith") as constructor:
@@ -152,3 +156,53 @@ def test_build_client_kwargs(
     else:
         assert isinstance(config, EventProcessorConfig)
         assert config.events_api_url == expected_config
+        assert config.max_buffer_items == 50
+        assert config.flush_interval_seconds == 2.5
+
+
+@pytest.mark.parametrize(
+    ("value", "metadata", "expected_metadata"),
+    [
+        (None, None, None),
+        (1, {"model": "challenger", "n": 2}, {"model": "challenger", "n": 2}),
+        (0.5, {}, {}),
+        (True, {"ok": True}, {"ok": True}),
+        ("positive", None, None),
+    ],
+)
+def test_conversion_recorder_calls_track_event_with_exact_kwargs(
+    value: Any, metadata: Any, expected_metadata: Any
+) -> None:
+    client = create_autospec(Flagsmith, instance=True)
+    FlagsmithConversionRecorder(client).record_conversion("purchase", "user-1", value, metadata)
+    client.track_event.assert_called_once_with(
+        event="purchase", identifier="user-1", value=value, metadata=expected_metadata
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(True, 1), (False, 0), (1, 1), (0, 0), (1.5, 1.5), ("x", "x"), ("true", "true"), (None, None)],
+)
+def test_conversion_recorder_sends_bools_as_numbers(value: Any, expected: Any) -> None:
+    client = create_autospec(Flagsmith, instance=True)
+    FlagsmithConversionRecorder(client).record_conversion("e", "u", value, None)
+    sent = client.track_event.call_args.kwargs["value"]
+    assert sent == expected
+    assert type(sent) is type(expected)
+
+
+def test_conversion_recorder_copies_metadata() -> None:
+    client = create_autospec(Flagsmith, instance=True)
+    metadata = {"a": 1}
+    FlagsmithConversionRecorder(client).record_conversion("e", "u", None, metadata)
+    sent = client.track_event.call_args.kwargs["metadata"]
+    assert sent == metadata
+    assert sent is not metadata
+
+
+def test_conversion_recorder_propagates_sdk_errors() -> None:
+    client = create_autospec(Flagsmith, instance=True)
+    client.track_event.side_effect = ValueError("Events must be enabled to track events.")
+    with pytest.raises(ValueError, match="Events must be enabled"):
+        FlagsmithConversionRecorder(client).record_conversion("e", "u", None, None)
