@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import TracebackType
 from typing import Any, Protocol
@@ -92,6 +92,9 @@ class RouterRuntime:
     (the context manager does this for you). Later refresh failures are logged and
     counted; the router keeps serving its previous snapshot.
 
+    ``clock`` (keyword-only) exists so tests can drive the shutdown deadline
+    deterministically; production code should leave it at ``time.monotonic``.
+
     Lifecycle transitions are serialised by one lock, so ``close`` blocks while a
     ``start`` is still loading models. ``close`` is idempotent and thread-safe: concurrent
     callers all return only after shutdown has completed.
@@ -107,6 +110,7 @@ class RouterRuntime:
         shutdown_timeout_seconds: float = 10.0,
         events_enabled: bool = True,
         logger: Any = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if refresh_interval_seconds <= 0:
             raise ValueError("refresh_interval_seconds must be > 0")
@@ -118,6 +122,7 @@ class RouterRuntime:
         self._interval = refresh_interval_seconds
         self._shutdown_timeout = shutdown_timeout_seconds
         self._events_enabled = events_enabled
+        self._clock = clock  # only ``close`` reads it, to compute the shutdown deadline
         self._log = logger or structlog.get_logger("mlflow_flagsmith.runtime")
         self._lifecycle_lock = threading.Lock()
         self._state_lock = threading.Lock()  # guards the two flags; never held during I/O
@@ -226,7 +231,7 @@ class RouterRuntime:
         budget by at most that floor.
         """
         budget = self._shutdown_timeout if timeout is None else timeout
-        deadline = time.monotonic() + budget
+        deadline = self._clock() + budget
         with self._lifecycle_lock:
             with self._state_lock:
                 if self._closed:
@@ -234,7 +239,7 @@ class RouterRuntime:
                 self._closed = True
             self._tracker.close()
             self._stop_refresher(budget)
-            self._close_client(max(deadline - time.monotonic(), _MIN_FLUSH_SECONDS))
+            self._close_client(max(deadline - self._clock(), _MIN_FLUSH_SECONDS))
         self._log.info("runtime_closed")
 
     def predict(
