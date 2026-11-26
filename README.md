@@ -4,7 +4,7 @@ An MLflow plugin that routes inference requests between MLflow Model Registry al
 (e.g. `@champion`, `@challenger`) using Flagsmith multivariate flags with sticky
 per-identity bucketing, and records exposures and outcomes for experimentation.
 
-**Status:** pre-alpha. Nothing is implemented yet.
+**Status:** pre-alpha. Routing, exposures, conversion tracking and the runtime lifecycle are implemented.
 
 ## Routing semantics
 
@@ -35,6 +35,69 @@ served the control value (e.g. `champion`). Variant keys and aliases are indepen
 are recorded after a successful prediction and never on `flag_disabled` or `fallback`;
 recording failures are logged and never fail the request. Model errors surface as
 `PredictionError`.
+
+## Lifecycle
+
+`RouterRuntime` is the composition root: it builds the Flagsmith client, router and
+conversion tracker, runs a background alias refresher, and flushes events on shutdown.
+
+```python
+from mlflow_flagsmith import RouterRuntime, RouterSettings
+
+settings = RouterSettings()  # reads MLFLOW_FLAGSMITH_* from the environment
+with RouterRuntime.from_settings(settings) as runtime:
+    result = runtime.predict("user-42", "I love this")
+    runtime.track_conversion("user-42", "thumbs_up", value=1)
+```
+
+- `start()` (or entering the `with` block) refreshes aliases synchronously. If that first
+  refresh fails it raises `RuntimeStartupError` so a server fails fast; later refresh
+  failures are logged and the previous snapshot keeps serving.
+- A single background thread re-resolves aliases every `alias_refresh_interval_seconds`.
+- **`close()` must run at shutdown** (the context manager does it). It refuses new
+  conversions, stops the refresher, then closes the Flagsmith client, which flushes its
+  event buffer. Without it, buffered exposures and conversions are lost and the
+  non-daemon refresher thread keeps the process alive. `close()` is idempotent and
+  thread-safe.
+
+## Tracking conversions
+
+```python
+accepted = runtime.track_conversion("user-42", "purchase", value=19.99, metadata={"plan": "pro"})
+```
+
+Conversions are joined to exposures by identity, so use the same identifier you pass to
+`predict`. The API is generic: pick event names that match the metrics you define in
+Flagsmith Experimentation.
+
+- Bad input (blank/over-long identifier, empty/over-128-character event name, a `$` prefix,
+  non-finite or unsupported `value`, non-scalar `metadata`) raises `InvalidConversionError`
+  or `InvalidIdentityError`.
+- Sink failures never reach your request path: they are logged (identity hash, event name,
+  error type only), counted, and the call returns `False`. So does tracking after `close()`
+  or when `MLFLOW_FLAGSMITH_ENABLE_EVENTS=false` (one warning at startup).
+- `runtime.stats` returns frozen counters (`accepted`, `failed`, `dropped`, refresh counts).
+- Flagsmith stores `value` as text and reads it as a number for `sum`/`mean` metrics, so
+  send `1`/`0` rather than `True`/`False` if you want a mean rate.
+
+## Configuration
+
+All settings are environment variables prefixed `MLFLOW_FLAGSMITH_`.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `FLAGSMITH_ENVIRONMENT_KEY` | required | Flagsmith server-side environment key. |
+| `MODEL_NAME` / `FLAG_KEY` | required | Registered model and routing flag. |
+| `ALIASES` / `DEFAULT_ALIAS` | required / `champion` | Routable aliases (JSON list or comma-separated) and the fallback. |
+| `FLAGSMITH_API_URL` / `EVENTS_API_URL` | SDK defaults | Self-hosted API and events endpoints. |
+| `ENABLE_EVENTS` | `true` | Record exposures and conversions. |
+| `ENABLE_LOCAL_EVALUATION` | `true` | Evaluate flags locally. |
+| `ENVIRONMENT_REFRESH_INTERVAL_SECONDS` | `60` | Flagsmith environment poll interval. |
+| `ALIAS_REFRESH_INTERVAL_SECONDS` | `30` | How often registry aliases are re-resolved. |
+| `SHUTDOWN_TIMEOUT_SECONDS` | `10` | Bound on joining the refresher and flushing events at `close()`. |
+| `EVENTS_MAX_BUFFER_ITEMS` | `1000` | SDK event buffer size (oldest dropped when full). |
+| `EVENTS_FLUSH_INTERVAL_SECONDS` | `10` | SDK event batch interval. |
+| `MLFLOW_TRACKING_URI` | MLflow default | Becomes the process-wide MLflow tracking URI. |
 
 ## Development
 
