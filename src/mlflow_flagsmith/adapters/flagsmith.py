@@ -106,11 +106,7 @@ def _to_decision(flag: Flag | DefaultFlag) -> FlagDecision:
 
 def build_flagsmith_client(settings: RouterSettings) -> Flagsmith:
     """Create a ``Flagsmith`` client from settings. The caller must ``close()`` it."""
-    event_config = (
-        EventProcessorConfig(events_api_url=settings.events_api_url)
-        if settings.enable_events and settings.events_api_url
-        else None
-    )
+    event_config = _event_processor_config(settings) if settings.enable_events else None
     return Flagsmith(
         environment_key=settings.flagsmith_environment_key.get_secret_value(),
         api_url=settings.flagsmith_api_url,
@@ -119,3 +115,13 @@ def build_flagsmith_client(settings: RouterSettings) -> Flagsmith:
         enable_events=settings.enable_events,
         event_processor_config=event_config,
     )
+
+
+def _event_processor_config(settings: RouterSettings) -> EventProcessorConfig:
+    config = EventProcessorConfig(
+        max_buffer_items=settings.events_max_buffer_items,
+        flush_interval_seconds=settings.events_flush_interval_seconds,
+    )
+    if settings.events_api_url:
+        config.events_api_url = settings.events_api_url
+    return config

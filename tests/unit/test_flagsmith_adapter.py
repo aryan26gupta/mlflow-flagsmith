@@ -6,6 +6,7 @@ from unittest.mock import create_autospec
 
 import pytest
 from flagsmith import EventProcessorConfig, Flagsmith
+from flagsmith.analytics import DEFAULT_EVENT_API_URL
 from flagsmith.models import DefaultFlag, ExperimentMetadata, Flag, Flags
 
 from mlflow_flagsmith.adapters.flagsmith import (
@@ -123,7 +124,7 @@ def _settings(**overrides: Any) -> RouterSettings:
 @pytest.mark.parametrize(
     ("overrides", "expected_events", "expected_config"),
     [
-        ({}, True, None),
+        ({}, True, DEFAULT_EVENT_API_URL),
         ({"events_api_url": "https://events.example"}, True, "https://events.example"),
         ({"events_api_url": "https://events.example", "enable_events": False}, False, None),
         ({"enable_events": False}, False, None),
@@ -136,6 +137,8 @@ def test_build_client_kwargs(
         flagsmith_api_url="https://flags.example/api/v1/",
         enable_local_evaluation=False,
         environment_refresh_interval_seconds=12.5,
+        events_max_buffer_items=50,
+        events_flush_interval_seconds=2.5,
         **overrides,
     )
     with mock.patch("mlflow_flagsmith.adapters.flagsmith.Flagsmith") as constructor:
@@ -153,6 +156,8 @@ def test_build_client_kwargs(
     else:
         assert isinstance(config, EventProcessorConfig)
         assert config.events_api_url == expected_config
+        assert config.max_buffer_items == 50
+        assert config.flush_interval_seconds == 2.5
 
 
 @pytest.mark.parametrize(
