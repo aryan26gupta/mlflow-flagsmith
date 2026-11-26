@@ -21,8 +21,8 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "mlflow>=3.0",
-    "flagsmith>=3.0",
+    "mlflow-skinny>=3.0",
+    "flagsmith>=6.3.0",
     "pydantic>=2",
     "pydantic-settings>=2",
     "structlog",
@@ -30,7 +30,7 @@ dependencies = [
 
 [project.optional-dependencies]
 serve = ["fastapi", "uvicorn[standard]", "prometheus-client"]
-demo = ["transformers", "torch", "datasets", "httpx"]
+demo = ["mlflow>=3.0", "transformers", "torch", "datasets", "httpx"]
 
 [project.scripts]
 mlflow-flagsmith = "mlflow_flagsmith.cli:main"
@@ -40,6 +40,7 @@ mlflow-flagsmith = "mlflow_flagsmith.cli:main"
 
 [dependency-groups]
 dev = [
+    "mlflow>=3.0",
     "pytest",
     "pytest-cov",
     "pytest-timeout",
@@ -66,7 +67,7 @@ select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "ASYNC", "S"]
 "tests/**" = ["S101"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["mlflow_flagsmith"]
+known-first-party = ["mlflow_flagsmith", "tests"]
 
 [tool.mypy]
 python_version = "3.10"
@@ -76,6 +77,7 @@ plugins = ["pydantic.mypy"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 addopts = "-ra --strict-markers --strict-config"
 timeout = 30
 markers = ["integration: tests requiring external services (Flagsmith, MLflow server)"]

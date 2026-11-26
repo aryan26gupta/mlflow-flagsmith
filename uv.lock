@@ -3307,7 +3307,7 @@ name = "mlflow-flagsmith"
 source = { editable = "." }
 dependencies = [
     { name = "flagsmith" },
-    { name = "mlflow" },
+    { name = "mlflow-skinny" },
     { name = "pydantic" },
     { name = "pydantic-settings", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "pydantic-settings", version = "2.16.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
@@ -3318,6 +3318,7 @@ dependencies = [
 demo = [
     { name = "datasets" },
     { name = "httpx" },
+    { name = "mlflow" },
     { name = "torch", version = "2.14.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "transformers", version = "5.20.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
@@ -3332,6 +3333,7 @@ serve = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "mlflow" },
     { name = "mypy" },
     { name = "pre-commit", version = "4.6.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "pre-commit", version = "4.7.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
@@ -3345,9 +3347,10 @@ dev = [
 requires-dist = [
     { name = "datasets", marker = "extra == 'demo'" },
     { name = "fastapi", marker = "extra == 'serve'" },
-    { name = "flagsmith", specifier = ">=3.0" },
+    { name = "flagsmith", specifier = ">=6.3.0" },
     { name = "httpx", marker = "extra == 'demo'" },
-    { name = "mlflow", specifier = ">=3.0" },
+    { name = "mlflow", marker = "extra == 'demo'", specifier = ">=3.0" },
+    { name = "mlflow-skinny", specifier = ">=3.0" },
     { name = "prometheus-client", marker = "extra == 'serve'" },
     { name = "pydantic", specifier = ">=2" },
     { name = "pydantic-settings", specifier = ">=2" },
@@ -3360,6 +3363,7 @@ provides-extras = ["demo", "serve"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "mlflow", specifier = ">=3.0" },
     { name = "mypy" },
     { name = "pre-commit" },
     { name = "pytest" },

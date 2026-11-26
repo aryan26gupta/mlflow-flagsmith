@@ -18,7 +18,7 @@ typecheck:
 	uv run mypy
 
 test:
-	uv run pytest tests/unit --cov=mlflow_flagsmith
+	uv run pytest tests/unit --cov=mlflow_flagsmith --cov-fail-under=90
 
 test-integration:
 	RUN_INTEGRATION=1 uv run pytest -m integration
