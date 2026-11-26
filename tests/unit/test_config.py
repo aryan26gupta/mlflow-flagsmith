@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 from pydantic import ValidationError
 
@@ -92,3 +97,31 @@ def test_secret_not_in_repr_or_str(env: pytest.MonkeyPatch) -> None:
     assert "super-secret" not in str(settings)
     assert "super-secret" not in settings.model_dump_json()
     assert settings.flagsmith_environment_key.get_secret_value() == "ser.super-secret-key"
+
+
+def test_unit_suite_ignores_ambient_environment() -> None:
+    """Regression: a sourced integration.env must not change unit-test outcomes.
+
+    Runs the two tests that used to fail in a child pytest whose environment carries
+    ambient ``MLFLOW_FLAGSMITH_*`` values.
+    """
+    env = {
+        **os.environ,
+        "MLFLOW_FLAGSMITH_EVENTS_API_URL": "http://ambient.invalid/api/",
+        "MLFLOW_FLAGSMITH_FLAGSMITH_API_URL": "http://ambient.invalid/api/v1/",
+        "MLFLOW_FLAGSMITH_FLAGSMITH_ENVIRONMENT_KEY": "ambient-key",
+    }
+    here = Path(__file__).parent
+    result = subprocess.run(  # noqa: S603
+        [
+            sys.executable, "-m", "pytest", "-q", "--no-cov", "-p", "no:cacheprovider",
+            f"{here / 'test_config.py'}::test_defaults",
+            f"{here / 'test_flagsmith_adapter.py'}::test_build_client_kwargs",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )  # fmt: skip
+    assert result.returncode == 0, result.stdout + result.stderr
