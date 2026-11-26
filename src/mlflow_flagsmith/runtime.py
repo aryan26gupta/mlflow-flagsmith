@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import TracebackType
@@ -24,6 +25,13 @@ from mlflow_flagsmith.conversions import ConversionStats, ConversionTracker
 from mlflow_flagsmith.errors import RuntimeLifecycleError, RuntimeStartupError
 from mlflow_flagsmith.ports import ConversionValue, MetadataValue, TraitValue
 from mlflow_flagsmith.router import FlagRoutedModel, RoutedPrediction
+
+_MIN_FLUSH_SECONDS = 0.5
+"""Floor for the client flush during ``close``.
+
+A refresher that uses up the whole shutdown budget must not leave the event flush with
+nothing, or buffered exposures and conversions would be dropped. The price is that the
+total time of ``close`` can exceed its budget by at most this much."""
 
 
 class Router(Protocol):
@@ -212,17 +220,21 @@ class RouterRuntime:
 
         Order: (1) refuse new conversions, (2) stop and join the refresher, (3) flush and
         close the client. A failure in one step is logged and does not skip the next.
-        ``timeout`` (default: ``shutdown_timeout_seconds``) bounds the join and the flush.
+        ``timeout`` (default: ``shutdown_timeout_seconds``) is a single budget for the whole
+        call: the refresher join may use all of it, and the client flush gets whatever
+        remains, but never less than ``_MIN_FLUSH_SECONDS``. So the total can exceed the
+        budget by at most that floor.
         """
-        wait = self._shutdown_timeout if timeout is None else timeout
+        budget = self._shutdown_timeout if timeout is None else timeout
+        deadline = time.monotonic() + budget
         with self._lifecycle_lock:
             with self._state_lock:
                 if self._closed:
                     return
                 self._closed = True
             self._tracker.close()
-            self._stop_refresher(wait)
-            self._close_client(wait)
+            self._stop_refresher(budget)
+            self._close_client(max(deadline - time.monotonic(), _MIN_FLUSH_SECONDS))
         self._log.info("runtime_closed")
 
     def predict(

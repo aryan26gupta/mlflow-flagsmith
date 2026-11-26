@@ -185,10 +185,12 @@ def test_close_uses_default_and_explicit_timeouts() -> None:
     runtime.start()
     runtime.close()
     runtime.close(timeout=99)
-    assert client.close_calls == [5]
+    [default_budget] = client.close_calls
+    assert 4.5 < default_budget <= 5
     other, _, other_client, _ = make_runtime()
     other.close(timeout=1.5)
-    assert other_client.close_calls == [1.5]
+    [explicit_budget] = other_client.close_calls
+    assert 1.0 < explicit_budget <= 1.5
 
 
 def test_close_is_idempotent_and_works_without_start() -> None:
@@ -250,7 +252,38 @@ def test_refresher_join_timeout_logs_warning_and_still_closes_client() -> None:
         assert [e["event"] for e in logs if e["log_level"] == "warning"] == [
             "refresher_did_not_stop"
         ]
-        assert client.close_calls == [0.05]
+        assert client.close_calls == [runtime_module._MIN_FLUSH_SECONDS]
+    finally:
+        release.set()
+
+
+def test_close_shares_one_budget_between_join_and_flush() -> None:
+    release = threading.Event()
+    router = FakeRouter(block=release)
+    runtime, _, client, _ = make_runtime(router, interval=FAST)
+    runtime.start()
+    assert router.entered.wait(timeout=2)
+    threading.Timer(0.2, release.set).start()
+    started = time.monotonic()
+    runtime.close(timeout=1.0)
+    elapsed = time.monotonic() - started
+    [flush_budget] = client.close_calls
+    assert elapsed < 0.6  # the join ended when the refresher unblocked, not at the budget
+    assert runtime_module._MIN_FLUSH_SECONDS < flush_budget < 1.0 - 0.1
+    assert flush_budget + elapsed == pytest.approx(1.0, abs=0.1)
+
+
+def test_flush_gets_the_floor_when_the_refresher_uses_the_whole_budget() -> None:
+    release = threading.Event()
+    router = FakeRouter(block=release)
+    runtime, _, client, _ = make_runtime(router, interval=FAST)
+    runtime.start()
+    assert router.entered.wait(timeout=2)
+    try:
+        started = time.monotonic()
+        runtime.close(timeout=0.2)
+        assert time.monotonic() - started < 0.2 + 0.3
+        assert client.close_calls == [runtime_module._MIN_FLUSH_SECONDS]
     finally:
         release.set()
 
@@ -314,6 +347,11 @@ def wired(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     return seen
 
 
+def _assert_closed_within_budget(client: Any, budget: float) -> None:
+    client.close.assert_called_once()
+    assert client.close.call_args.kwargs["timeout_seconds"] == pytest.approx(budget, abs=0.5)
+
+
 def test_from_settings_wires_collaborators_with_events(wired: dict[str, Any]) -> None:
     settings = _settings()
     runtime = RouterRuntime.from_settings(settings, logger=QUIET)
@@ -330,7 +368,7 @@ def test_from_settings_wires_collaborators_with_events(wired: dict[str, Any]) ->
     client.track_event.assert_called_once_with(
         event="purchase", identifier="user-1", value=1, metadata={"k": "v"}
     )
-    client.close.assert_called_once_with(timeout_seconds=3)
+    _assert_closed_within_budget(client, 3)
 
 
 def test_from_settings_without_events_has_no_recorders(wired: dict[str, Any]) -> None:
@@ -339,7 +377,7 @@ def test_from_settings_without_events_has_no_recorders(wired: dict[str, Any]) ->
     with runtime:
         assert runtime.track_conversion("user-1", "purchase") is False
     wired["client"].track_event.assert_not_called()
-    wired["client"].close.assert_called_once_with(timeout_seconds=3)
+    _assert_closed_within_budget(wired["client"], 3)
 
 
 def test_from_settings_closes_client_if_construction_fails(

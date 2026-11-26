@@ -17,8 +17,10 @@ class RouterSettings(BaseSettings):
 
     ``events_*`` tune the Flagsmith SDK's own event buffer and apply only when
     ``enable_events`` is true. ``alias_refresh_interval_seconds`` is how often the
-    runtime re-resolves registry aliases; ``shutdown_timeout_seconds`` bounds how long
-    ``close`` waits for the refresher thread and for buffered events to be flushed.
+    runtime re-resolves registry aliases; ``shutdown_timeout_seconds`` is the single
+    budget ``close`` spends joining the refresher thread and then flushing buffered
+    events (the flush gets what remains). The flush is guaranteed at least 0.5 seconds,
+    so ``close`` can exceed the budget by at most that.
     """
 
     model_config = SettingsConfigDict(
