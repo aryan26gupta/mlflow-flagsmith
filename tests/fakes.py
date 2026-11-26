@@ -24,7 +24,13 @@ class FakePredictor:
 
 
 class FakeEvaluator:
-    """Deterministic bucketing: sha256(identifier) % 100 against cumulative weights."""
+    """Deterministic bucketing: sha256(identifier) % 100 against cumulative weights.
+
+    Like the real engine (flagsmith-flag-engine 11.1.2,
+    ``flag_engine/segments/evaluator.py`` ~L396-414), identities in the control bucket
+    (here: ``control_alias``, whose value is the flag's control value) get the reserved
+    variant key ``"control"``; other buckets use the alias as their variant key.
+    """
 
     def __init__(
         self,
@@ -36,6 +42,7 @@ class FakeEvaluator:
         in_experiment: bool = True,
         experiment_id: int | None = 7,
         variant_override: str | None = None,
+        control_alias: str = "champion",
     ) -> None:
         self.weights = dict(weights or {"champion": 100})
         self.enabled = enabled
@@ -44,6 +51,7 @@ class FakeEvaluator:
         self.in_experiment = in_experiment
         self.experiment_id = experiment_id
         self.variant_override = variant_override
+        self.control_alias = control_alias
         self.calls: list[tuple[str, str, Mapping[str, TraitValue] | None]] = []
 
     def bucket(self, identifier: str) -> str:
@@ -54,6 +62,9 @@ class FakeEvaluator:
             if point < upper:
                 return alias
         return next(iter(self.weights))
+
+    def _variant_for(self, alias: str) -> str:
+        return "control" if alias == self.control_alias else alias
 
     def evaluate(
         self,
@@ -69,7 +80,7 @@ class FakeEvaluator:
         return FlagDecision(
             enabled=self.enabled,
             value=value,
-            variant_key=self.variant_override or alias,
+            variant_key=self.variant_override or self._variant_for(alias),
             in_experiment=self.in_experiment,
             experiment_id=self.experiment_id,
         )

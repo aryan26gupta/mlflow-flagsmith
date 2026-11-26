@@ -85,8 +85,8 @@ class FlagRoutedModel:
     lock after loading new versions outside it.
 
     Exposures are recorded through the optional ``exposure_recorder`` only after a
-    successful prediction, and only when the flag's assigned variant was actually
-    served (never on kill switch or fallback); recorder failures never fail a request.
+    successful prediction, and only when the flag's own assignment was served
+    (never on kill switch or fallback); recorder failures never fail a request.
 
     The router does not own the evaluator's or recorder's resources. The caller (composition
     root) must close the Flagsmith client at shutdown.
@@ -300,7 +300,7 @@ class FlagRoutedModel:
             RouteSource.FLAG,
             None,
             flag.in_experiment,
-            _exposure_for(flag, route.alias),
+            _exposure_for(flag),
         )
 
     def _fallback(self, reason: FallbackReason, in_experiment: bool) -> _Decision:
@@ -313,10 +313,8 @@ class FlagRoutedModel:
         )
 
 
-def _exposure_for(flag: FlagDecision, served_alias: str) -> _Exposure | None:
+def _exposure_for(flag: FlagDecision) -> _Exposure | None:
     if not flag.in_experiment or flag.variant_key is None or flag.experiment_id is None:
-        return None
-    if flag.variant_key != served_alias:
         return None
     return _Exposure(flag.variant_key, flag.experiment_id)
 

@@ -351,10 +351,9 @@ def test_routed_prediction_log_is_debug_level() -> None:
         ({"value_override": "nonexistent"}, False),
         ({"value_override": "{broken"}, False),
         ({"error": RuntimeError("down")}, False),
-        ({"variant_override": "social"}, False),
     ],
 )
-def test_exposure_only_for_served_assigned_variant(
+def test_exposure_only_for_flag_served_routes(
     evaluator_kwargs: dict[str, Any], expected_exposure: bool
 ) -> None:
     recorder = FakeExposureRecorder()
@@ -364,6 +363,33 @@ def test_exposure_only_for_served_assigned_variant(
     assert result.exposure_recorded is expected_exposure
     expected_calls = [("routing", "user-1", "challenger", 7, {"plan": "pro"})]
     assert recorder.calls == (expected_calls if expected_exposure else [])
+
+
+def test_control_bucket_records_exposure_with_control_variant() -> None:
+    recorder = FakeExposureRecorder()
+    evaluator = FakeEvaluator({"champion": 100})
+    router, _, _ = make_router(evaluator, recorder=recorder)
+    result = router.predict("user-1", None)
+    assert evaluator.evaluate("routing", "user-1", None).variant_key == "control"
+    assert (result.alias, result.source) == (
+        "champion",
+        RouteSource.FLAG,
+    )
+    assert result.exposure_recorded is True
+    assert recorder.calls == [("routing", "user-1", "control", 7, None)]
+
+
+def test_exposure_uses_variant_key_when_json_alias_differs() -> None:
+    recorder = FakeExposureRecorder()
+    evaluator = FakeEvaluator(
+        {"challenger": 100},
+        value_override='{"alias": "social", "min_confidence": 0.5}',
+        variant_override="variant-b",
+    )
+    router, _, _ = make_router(evaluator, recorder=recorder)
+    result = router.predict("user-1", None)
+    assert result.alias == "social"
+    assert recorder.calls == [("routing", "user-1", "variant-b", 7, None)]
 
 
 def test_variant_missing_records_nothing() -> None:
