@@ -20,6 +20,7 @@ from errors and logs.
 
 | Purpose | Method and path | Notes |
 | --- | --- | --- |
+| Version and capabilities | `GET <host>/version/` (host root, **not** under `/api/v1`) | Unauthenticated JSON: `image_tag`, `experimentation_enabled`, `is_saas`, `package_versions`. |
 | Environment | `GET /environments/{env_key}/` | Returns `id`, `name`, `project`. |
 | Features | `GET /projects/{pid}/features/?search=` | Paginated; match the exact `name`. |
 | Create feature | `POST /projects/{pid}/features/` | `type: "MULTIVARIATE"`, `initial_value` = control value. |

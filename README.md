@@ -127,8 +127,20 @@ mlflow-flagsmith doctor                            # read-only checks
   alias) and sets the weights. `--weights challenger=20,social=10` sets percentages; the control alias gets the
   remainder and aliases you omit keep their current allocation. An alias that exists in Flagsmith but not in the
   registry is reported and only deleted with `--prune`. `--enable` turns the flag on.
+- **Refusals (exit 2, nothing changed).** `sync` never converts or rewrites an existing flag. It blocks when the
+  feature exists but is not `MULTIVARIATE`, or when its control value in the environment is not the default
+  alias. To fix: delete and recreate the feature (`sync` recreates it as multivariate), or set the control value
+  to the default alias in Flagsmith by hand, then re-run.
 - **Experiments**: `sync` refuses (exit 2) to change weights while an experiment on the flag is running or paused,
   because Flagsmith will not stop you and doing so invalidates the results.
+- **Experiment side effects (Flagsmith behaviour, observed on 2.295.2).** Creating an experiment resets every
+  variant's *environment-default* allocation to 0%: identities outside the experiment cohort are served control,
+  and the router records no exposure for them because they are not in the experiment. `experiment complete`
+  rewrites the environment default according to the rollout decision (`control`, `variant` or `disable`).
+- **`doctor` checks the server too**: it reads `<host>/version/` and fails if Experimentation is disabled, and only
+  warns for versions below 2.291.0, versions other than 2.295.x (the only series verified) or an unreachable
+  `/version/` (for example on SaaS). `experiment create` and `warehouse ensure` refuse when Experimentation is
+  reported disabled.
 - **`--output json`** gives machine-readable output. **Exit codes**: `0` nothing to do or applied, `1` error or failed
   checks, `2` blocked, `3` a dry run found changes to apply.
 - **Credentials** come from the environment only (`MLFLOW_FLAGSMITH_ADMIN_API_KEY`, optional

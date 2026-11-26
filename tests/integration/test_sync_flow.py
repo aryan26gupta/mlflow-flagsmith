@@ -173,6 +173,7 @@ def test_full_sync_and_experiment_flow(
     code, out = cli("doctor")
     assert code == 0, out
     assert "[PASS] warehouse" in out and "[PASS] events url" in out
+    assert "[PASS] server capability" in out and "[PASS] server version" in out
 
     # experiment: create + start
     code, out = cli(
