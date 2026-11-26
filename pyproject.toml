@@ -1,0 +1,83 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mlflow-flagsmith"
+dynamic = ["version"]
+description = "MLflow plugin that routes inference between Model Registry aliases using Flagsmith flags."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Aryan Gupta" }]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Typing :: Typed",
+]
+dependencies = [
+    "mlflow-skinny>=3.0",
+    "flagsmith>=6.3.0",
+    "pydantic>=2",
+    "pydantic-settings>=2",
+    "structlog",
+]
+
+[project.optional-dependencies]
+serve = ["fastapi", "uvicorn[standard]", "prometheus-client"]
+demo = ["mlflow>=3.0", "transformers", "torch", "datasets", "httpx"]
+
+[project.scripts]
+mlflow-flagsmith = "mlflow_flagsmith.cli:main"
+
+# TODO(Phase 4): add the `mlflow.run_context_provider` entry point once the
+# provider class exists.
+
+[dependency-groups]
+dev = [
+    "mlflow>=3.0",
+    "pytest",
+    "pytest-cov",
+    "pytest-timeout",
+    "ruff",
+    "mypy",
+    "pre-commit",
+]
+
+[tool.hatch.version]
+path = "src/mlflow_flagsmith/__about__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mlflow_flagsmith"]
+
+[tool.ruff]
+line-length = 100
+src = ["src", "tests"]
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "ASYNC", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["mlflow_flagsmith", "tests"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+files = ["src"]
+plugins = ["pydantic.mypy"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra --strict-markers --strict-config"
+timeout = 30
+markers = ["integration: tests requiring external services (Flagsmith, MLflow server)"]
