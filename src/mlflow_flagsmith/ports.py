@@ -17,6 +17,7 @@ class FlagDecision:
     value: object
     variant_key: str | None
     in_experiment: bool
+    experiment_id: int | None = None
 
 
 class FlagEvaluator(Protocol):
@@ -29,6 +30,21 @@ class FlagEvaluator(Protocol):
         traits: Mapping[str, TraitValue] | None,
     ) -> FlagDecision:
         """Return the flag decision for ``identifier``."""
+        ...
+
+
+class ExposureRecorder(Protocol):
+    """Records that an identity was actually served a variant of an experiment."""
+
+    def record_exposure(
+        self,
+        flag_key: str,
+        identifier: str,
+        variant_key: str,
+        experiment_id: int,
+        traits: Mapping[str, TraitValue] | None,
+    ) -> None:
+        """Record one exposure."""
         ...
 
 

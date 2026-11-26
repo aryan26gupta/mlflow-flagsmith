@@ -8,7 +8,11 @@ import pytest
 from flagsmith import EventProcessorConfig, Flagsmith
 from flagsmith.models import DefaultFlag, ExperimentMetadata, Flag, Flags
 
-from mlflow_flagsmith.adapters.flagsmith import FlagsmithEvaluator, build_flagsmith_client
+from mlflow_flagsmith.adapters.flagsmith import (
+    FlagsmithEvaluator,
+    FlagsmithExposureRecorder,
+    build_flagsmith_client,
+)
 from mlflow_flagsmith.config import RouterSettings
 from mlflow_flagsmith.ports import FlagDecision
 
@@ -30,8 +34,16 @@ def _flag(
     )
 
 
+def _client_returning(flag: Flag | DefaultFlag) -> Any:
+    client = create_autospec(Flagsmith, instance=True)
+    flags = create_autospec(Flags, instance=True)
+    flags.get_flag.return_value = flag
+    client.get_identity_flags.return_value = flags
+    return client
+
+
 EXPERIMENT_IN = ExperimentMetadata(id=7, name="exp", in_experiment=True)
-EXPERIMENT_OUT = ExperimentMetadata(id=7, name="exp", in_experiment=False)
+EXPERIMENT_OUT = ExperimentMetadata(id=8, name="exp", in_experiment=False)
 
 
 @pytest.mark.parametrize(
@@ -39,59 +51,61 @@ EXPERIMENT_OUT = ExperimentMetadata(id=7, name="exp", in_experiment=False)
     [
         (
             _flag(experiment=EXPERIMENT_IN),
-            FlagDecision(True, "challenger", "challenger", True),
+            FlagDecision(True, "challenger", "challenger", True, 7),
         ),
         (
             _flag(experiment=EXPERIMENT_OUT),
-            FlagDecision(True, "challenger", "challenger", False),
+            FlagDecision(True, "challenger", "challenger", False, 8),
         ),
-        (_flag(), FlagDecision(True, "challenger", "challenger", False)),
+        (_flag(), FlagDecision(True, "challenger", "challenger", False, None)),
         (
             _flag(enabled=False, variant=None, value="champion"),
-            FlagDecision(False, "champion", None, False),
+            FlagDecision(False, "champion", None, False, None),
         ),
-        (DefaultFlag(enabled=False, value=None), FlagDecision(False, None, None, False)),
+        (DefaultFlag(enabled=False, value=None), FlagDecision(False, None, None, False, None)),
     ],
 )
-@pytest.mark.parametrize("use_experiments", [True, False])
-def test_decision_mapping(
-    flag: Flag | DefaultFlag, expected: FlagDecision, use_experiments: bool
-) -> None:
-    client = create_autospec(Flagsmith, instance=True)
-    client.get_experiment_flag.return_value = flag
-    client.get_identity_flags.return_value = (
-        Flags(flags={"routing": flag})
-        if isinstance(flag, Flag)
-        else create_autospec(Flags, instance=True, **{"get_flag.return_value": flag})
+def test_decision_mapping(flag: Flag | DefaultFlag, expected: FlagDecision) -> None:
+    assert (
+        FlagsmithEvaluator(_client_returning(flag)).evaluate("routing", "user-1", None) == expected
     )
-    evaluator = FlagsmithEvaluator(client, use_experiments=use_experiments)
-    assert evaluator.evaluate("routing", "user-1", None) == expected
 
 
-def test_experiment_path_records_exposure_via_experiment_flag() -> None:
-    client = create_autospec(Flagsmith, instance=True)
-    client.get_experiment_flag.return_value = _flag(experiment=EXPERIMENT_IN)
+def test_evaluate_never_records_exposure() -> None:
+    client = _client_returning(_flag(experiment=EXPERIMENT_IN))
     traits = {"plan": "pro"}
-    FlagsmithEvaluator(client, use_experiments=True).evaluate("routing", "user-1", traits)
-    client.get_experiment_flag.assert_called_once_with("routing", "user-1", traits)
-    client.get_identity_flags.assert_not_called()
-
-
-def test_plain_path_uses_identity_flags() -> None:
-    client = create_autospec(Flagsmith, instance=True)
-    flags = create_autospec(Flags, instance=True)
-    flags.get_flag.return_value = _flag()
-    client.get_identity_flags.return_value = flags
-    FlagsmithEvaluator(client, use_experiments=False).evaluate("routing", "user-1", {"a": 1})
-    client.get_identity_flags.assert_called_once_with("user-1", {"a": 1})
-    flags.get_flag.assert_called_once_with("routing")
+    FlagsmithEvaluator(client).evaluate("routing", "user-1", traits)
+    client.get_identity_flags.assert_called_once_with("user-1", traits)
+    client.get_identity_flags.return_value.get_flag.assert_called_once_with("routing")
     client.get_experiment_flag.assert_not_called()
+    client.track_exposure_event.assert_not_called()
 
 
-def test_close_delegates() -> None:
-    client = create_autospec(Flagsmith, instance=True)
-    FlagsmithEvaluator(client, use_experiments=False).close()
-    client.close.assert_called_once_with()
+def test_recorder_sends_exactly_what_get_experiment_flag_sends() -> None:
+    """Mirror ``Flagsmith.get_experiment_flag`` (flagsmith 6.7.0, flagsmith.py:399-405).
+
+    The SDK's own method is run against a stand-in client and the arguments it hands to
+    ``track_exposure_event`` are compared with those the recorder sends.
+    """
+    traits = {"plan": "pro"}
+    flag = _flag(experiment=EXPERIMENT_IN)
+    sdk_client = mock.Mock(spec=Flagsmith)
+    sdk_client._event_processor = object()
+    sdk_client.get_identity_flags.return_value = Flags(flags={"routing": flag})
+    Flagsmith.get_experiment_flag(sdk_client, "routing", "user-1", traits)
+
+    ours = create_autospec(Flagsmith, instance=True)
+    FlagsmithExposureRecorder(ours).record_exposure("routing", "user-1", "challenger", 7, traits)
+
+    sdk_client.track_exposure_event.assert_called_once()
+    assert ours.track_exposure_event.call_args == sdk_client.track_exposure_event.call_args
+    assert ours.track_exposure_event.call_args.kwargs == {
+        "feature_name": "routing",
+        "identifier": "user-1",
+        "value": "challenger",
+        "traits": traits,
+        "metadata": {"experiment_id": 7},
+    }
 
 
 def _settings(**overrides: Any) -> RouterSettings:

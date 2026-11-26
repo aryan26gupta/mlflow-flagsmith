@@ -29,3 +29,12 @@ class RouterNotReadyError(MlflowFlagsmithError):
 
 class InvalidIdentityError(MlflowFlagsmithError):
     """The identity supplied for routing is empty or too long."""
+
+
+class PredictionError(MlflowFlagsmithError):
+    """The routed model raised while predicting."""
+
+    def __init__(self, message: str, *, alias: str, model_version: str) -> None:
+        super().__init__(message)
+        self.alias = alias
+        self.model_version = model_version
