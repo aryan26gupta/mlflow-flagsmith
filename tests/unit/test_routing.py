@@ -18,7 +18,10 @@ from mlflow_flagsmith.routing import FallbackReason, RouteConfig, RouteSource, p
             '{"alias": "social", "min_confidence": 0.7, "params": {"k": [1, {"a": null}]}}',
             RouteConfig(alias="social", min_confidence=0.7, params={"k": [1, {"a": None}]}),
         ),
-        ({"alias": "champion", "min_confidence": 1}, RouteConfig(alias="champion", min_confidence=1)),
+        (
+            {"alias": "champion", "min_confidence": 1},
+            RouteConfig(alias="champion", min_confidence=1),
+        ),
         ({"alias": "champion"}, RouteConfig(alias="champion")),
     ],
 )

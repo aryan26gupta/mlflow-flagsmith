@@ -60,7 +60,9 @@ def test_alias_parsing(env: pytest.MonkeyPatch, raw: str, expected: list[str]) -
         ({"FLAG_KEY": ""}, "flag_key"),
     ],
 )
-def test_validation_errors(env: pytest.MonkeyPatch, overrides: dict[str, str], message: str) -> None:
+def test_validation_errors(
+    env: pytest.MonkeyPatch, overrides: dict[str, str], message: str
+) -> None:
     for key, value in overrides.items():
         env.setenv(f"MLFLOW_FLAGSMITH_{key}", value)
     with pytest.raises(ValidationError, match=message):
