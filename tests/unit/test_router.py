@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections import Counter
+import time
 from typing import Any
 
 import pytest
@@ -13,6 +13,7 @@ from mlflow_flagsmith.errors import (
     AliasNotFoundError,
     ConfigurationError,
     InvalidIdentityError,
+    ModelLoadError,
     PredictionError,
     RouterNotReadyError,
 )
@@ -106,17 +107,16 @@ def test_identifier_is_stripped_before_evaluation() -> None:
     assert evaluator.calls[0][1] == "user-1"
 
 
-def test_sticky_for_same_identifier() -> None:
+def test_router_adds_no_randomness_of_its_own() -> None:
+    """With a deterministic evaluator, the router must return the same alias every time.
+
+    This does NOT test Flagsmith's bucketing (the fake evaluator does its own hashing);
+    stickiness and split ratios of the real engine are covered in
+    ``test_router_flag_engine.py``.
+    """
     router, _, _ = make_router()
     aliases = {router.predict("sticky-user", None).alias for _ in range(1000)}
     assert len(aliases) == 1
-
-
-def test_split_ratio_within_tolerance() -> None:
-    router, _, _ = make_router()
-    counts = Counter(router.predict(f"user-{i}", None).alias for i in range(10_000))
-    for alias, expected in {"champion": 0.7, "challenger": 0.2, "social": 0.1}.items():
-        assert counts[alias] / 10_000 == pytest.approx(expected, abs=0.03)
 
 
 def test_kill_switch_routes_to_default() -> None:
@@ -217,7 +217,8 @@ def test_default_alias_failure_keeps_previous_snapshot(failure: str) -> None:
     else:
         registry.move("champion", "bad")
         registry.load_failures.add("bad")
-    with pytest.raises(Exception):  # noqa: B017  # AliasNotFoundError or ModelLoadError
+    expected = AliasNotFoundError if failure == "resolve" else ModelLoadError
+    with pytest.raises(expected):
         router.refresh()
     assert router.ready is True
     assert router.predict("u", None).model_version == "1"
@@ -283,48 +284,81 @@ def test_raw_identifier_and_traits_never_logged() -> None:
 
 
 def test_concurrent_predict_during_refresh() -> None:
+    """Predictions and refreshes provably overlap, and every prediction is coherent.
+
+    The refresher swaps in a new version, then waits until some predictor has observed it
+    before moving on. So every refresh completes while predictors are running, and several
+    distinct champion versions are served, which a no-overlap run cannot do.
+    """
+    refreshes_needed = 8
+    deadline = time.monotonic() + 20
     router, _, registry = make_router(FakeEvaluator({"champion": 50, "challenger": 50}))
-    stop = threading.Event()
+    done = threading.Event()
     errors: list[BaseException] = []
-    results: list[tuple[str, str]] = []
-    valid_pairs = {("champion", "1"), ("challenger", "2"), ("social", "3")}
-    valid_pairs |= {
-        (a, str(n + k)) for n in range(10, 40) for a, k in (("champion", 0), ("challenger", 1))
-    }
+    seen_lock = threading.Lock()
+    champion_versions_seen: set[str] = set()
+    pairs: set[tuple[str, str]] = set()
+    refreshes_while_predicting = 0
+    running_workers = 0
 
     def predictor(worker: int) -> None:
+        nonlocal running_workers
+        with seen_lock:
+            running_workers += 1
         try:
-            for i in range(300):
+            i = 0
+            while not done.is_set() and time.monotonic() < deadline:
                 result = router.predict(f"w{worker}-{i}", None)
-                results.append((result.alias, result.model_version))
                 assert result.prediction["version"] == result.model_version
+                with seen_lock:
+                    pairs.add((result.alias, result.model_version))
+                    if result.alias == "champion":
+                        champion_versions_seen.add(result.model_version)
+                i += 1
         except BaseException as err:  # surfaced to the main thread
             errors.append(err)
+        finally:
+            with seen_lock:
+                running_workers -= 1
+
+    def observed(version: str) -> bool:
+        with seen_lock:
+            return version in champion_versions_seen
 
     def refresher() -> None:
+        nonlocal refreshes_while_predicting
         try:
-            n = 10
-            while not stop.is_set() and n < 40:
+            for n in range(10, 10 + refreshes_needed):
                 registry.move("champion", str(n))
-                registry.move("challenger", str(n + 1))
+                registry.move("challenger", str(n + 1000))
                 router.refresh()
-                n += 1
+                with seen_lock:
+                    if running_workers > 0:
+                        refreshes_while_predicting += 1
+                while not observed(str(n)) and time.monotonic() < deadline:
+                    time.sleep(0.001)
         except BaseException as err:  # surfaced to the main thread
             errors.append(err)
+        finally:
+            done.set()
 
-    workers = [threading.Thread(target=predictor, args=(w,)) for w in range(8)]
+    workers = [threading.Thread(target=predictor, args=(w,)) for w in range(4)]
     refresh_thread = threading.Thread(target=refresher)
-    for thread in [*workers, refresh_thread]:
-        thread.start()
     for thread in workers:
-        thread.join(timeout=20)
-    stop.set()
-    refresh_thread.join(timeout=20)
+        thread.start()
+    refresh_thread.start()
+    for thread in [*workers, refresh_thread]:
+        thread.join(timeout=30)
 
     assert not any(t.is_alive() for t in [*workers, refresh_thread])
     assert errors == []
-    assert len(results) == 8 * 300
-    assert set(results) <= valid_pairs
+    assert refreshes_while_predicting >= refreshes_needed >= 5
+    assert len(champion_versions_seen) > 1
+    assert {str(n) for n in range(10, 10 + refreshes_needed)} <= champion_versions_seen
+    valid = {("champion", "1"), ("challenger", "2")}
+    valid |= {("champion", str(n)) for n in range(10, 10 + refreshes_needed)}
+    valid |= {("challenger", str(n + 1000)) for n in range(10, 10 + refreshes_needed)}
+    assert pairs <= valid
 
 
 def test_model_failure_is_wrapped_with_context() -> None:
