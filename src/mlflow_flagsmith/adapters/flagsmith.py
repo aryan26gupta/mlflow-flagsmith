@@ -1,0 +1,93 @@
+"""Flagsmith-backed implementations of the ``FlagEvaluator`` and ``ExposureRecorder`` ports."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+
+from flagsmith import EventProcessorConfig, Flagsmith
+from flagsmith.models import DefaultFlag, Flag
+
+from mlflow_flagsmith.config import RouterSettings
+from mlflow_flagsmith.ports import FlagDecision, TraitValue
+
+
+class FlagsmithEvaluator:
+    """Evaluates flags through a caller-owned ``Flagsmith`` client without side effects.
+
+    Evaluation never records an exposure; pair it with ``FlagsmithExposureRecorder``
+    so exposures are only recorded for the variant the router actually served.
+    The evaluator does not own the client: call ``client.close()`` at shutdown.
+    """
+
+    def __init__(self, client: Flagsmith) -> None:
+        self._client = client
+
+    def evaluate(
+        self,
+        flag_key: str,
+        identifier: str,
+        traits: Mapping[str, TraitValue] | None,
+    ) -> FlagDecision:
+        """Evaluate ``flag_key`` for ``identifier`` and map the result to a ``FlagDecision``."""
+        flag = self._client.get_identity_flags(identifier, traits).get_flag(flag_key)
+        return _to_decision(flag)
+
+
+class FlagsmithExposureRecorder:
+    """Records exposure events through a caller-owned ``Flagsmith`` client.
+
+    The client must have events enabled. Arguments mirror what
+    ``Flagsmith.get_experiment_flag`` sends, so results match the SDK's own helper.
+    """
+
+    def __init__(self, client: Flagsmith) -> None:
+        self._client = client
+
+    def record_exposure(
+        self,
+        flag_key: str,
+        identifier: str,
+        variant_key: str,
+        experiment_id: int,
+        traits: Mapping[str, TraitValue] | None,
+    ) -> None:
+        """Send one exposure event for ``variant_key`` of experiment ``experiment_id``."""
+        self._client.track_exposure_event(
+            feature_name=flag_key,
+            identifier=identifier,
+            value=variant_key,
+            traits=traits,
+            metadata={"experiment_id": experiment_id},
+        )
+
+
+def _to_decision(flag: Flag | DefaultFlag) -> FlagDecision:
+    if not isinstance(flag, Flag):
+        return FlagDecision(
+            enabled=flag.enabled, value=flag.value, variant_key=None, in_experiment=False
+        )
+    experiment = flag.experiment
+    return FlagDecision(
+        enabled=flag.enabled,
+        value=flag.value,
+        variant_key=flag.variant,
+        in_experiment=bool(experiment and experiment.in_experiment),
+        experiment_id=experiment.id if experiment else None,
+    )
+
+
+def build_flagsmith_client(settings: RouterSettings) -> Flagsmith:
+    """Create a ``Flagsmith`` client from settings. The caller must ``close()`` it."""
+    event_config = (
+        EventProcessorConfig(events_api_url=settings.events_api_url)
+        if settings.enable_events and settings.events_api_url
+        else None
+    )
+    return Flagsmith(
+        environment_key=settings.flagsmith_environment_key.get_secret_value(),
+        api_url=settings.flagsmith_api_url,
+        enable_local_evaluation=settings.enable_local_evaluation,
+        environment_refresh_interval_seconds=settings.environment_refresh_interval_seconds,
+        enable_events=settings.enable_events,
+        event_processor_config=event_config,
+    )
