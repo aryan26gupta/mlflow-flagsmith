@@ -35,6 +35,14 @@ class InvalidConversionError(MlflowFlagsmithError):
     """A conversion event, value or metadata supplied by the caller is invalid."""
 
 
+class RuntimeLifecycleError(MlflowFlagsmithError):
+    """The runtime was started twice, or started after it was closed."""
+
+
+class RuntimeStartupError(MlflowFlagsmithError):
+    """The runtime's first alias refresh failed, so it cannot serve."""
+
+
 class PredictionError(MlflowFlagsmithError):
     """The routed model raised while predicting."""
 
