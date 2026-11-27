@@ -7,8 +7,12 @@ import threading
 from collections.abc import Mapping
 from typing import Any
 
+from mlflow_flagsmith.conversions import ConversionStats
 from mlflow_flagsmith.errors import AliasNotFoundError, ModelLoadError
 from mlflow_flagsmith.ports import ConversionValue, FlagDecision, MetadataValue, TraitValue
+from mlflow_flagsmith.router import RoutedPrediction
+from mlflow_flagsmith.routing import FallbackReason, RouteConfig, RouteSource
+from mlflow_flagsmith.runtime import RuntimeStats
 
 
 class FakePredictor:
@@ -259,3 +263,123 @@ class FakeClock:
             self._index += 1
         self.first_read.set()
         return value
+
+
+class FakeServingRuntime:
+    """``ServingRuntime`` stand-in for the HTTP layer.
+
+    ``block`` pauses inside ``predict`` so a test can fill ``max_in_flight``.
+    ``entered`` is set once ``entered_target`` predictions are inside that pause.
+    ``close`` is idempotent in effect (``ready`` stays false) but every call is counted.
+    """
+
+    def __init__(
+        self,
+        *,
+        prediction: Any = "positive",
+        alias: str = "champion",
+        model_version: str = "3",
+        source: RouteSource = RouteSource.FLAG,
+        fallback_reason: FallbackReason | None = None,
+        in_experiment: bool = True,
+        exposure_recorded: bool = True,
+        latency_ms: float = 4.0,
+        error: Exception | None = None,
+        conversion_result: bool = True,
+        conversion_error: Exception | None = None,
+        fail_start: BaseException | None = None,
+        block: threading.Event | None = None,
+        entered: threading.Event | None = None,
+        entered_target: int = 1,
+        stats: RuntimeStats | None = None,
+    ) -> None:
+        self.prediction = prediction
+        self.alias = alias
+        self.model_version = model_version
+        self.source = source
+        self.fallback_reason = fallback_reason
+        self.in_experiment = in_experiment
+        self.exposure_recorded = exposure_recorded
+        self.latency_ms = latency_ms
+        self.error = error
+        self.conversion_result = conversion_result
+        self.conversion_error = conversion_error
+        self.fail_start = fail_start
+        self.block = block
+        self.entered = entered or threading.Event()
+        self.entered_target = entered_target
+        self._stats = stats or RuntimeStats(ConversionStats())
+        self._ready = False
+        self._closed = False
+        self._active = 0
+        self._lock = threading.Lock()
+        self.start_calls = 0
+        self.close_calls = 0
+        self.predictions: list[tuple[str, Any, Mapping[str, TraitValue] | None]] = []
+        self.conversions: list[tuple[str, str, Any, Any]] = []
+
+    @property
+    def ready(self) -> bool:
+        return self._ready and not self._closed
+
+    @property
+    def stats(self) -> RuntimeStats:
+        return self._stats
+
+    @stats.setter
+    def stats(self, value: RuntimeStats) -> None:
+        self._stats = value
+
+    def start(self) -> None:
+        self.start_calls += 1
+        if self.fail_start is not None:
+            raise self.fail_start
+        self._ready = True
+
+    def close(self, timeout: float | None = None) -> None:
+        del timeout
+        self.close_calls += 1
+        self._closed = True
+        self._ready = False
+
+    def predict(
+        self, identifier: str, data: Any, traits: Mapping[str, TraitValue] | None = None
+    ) -> RoutedPrediction:
+        self.predictions.append((identifier, data, traits))
+        with self._lock:
+            self._active += 1
+            if self._active >= self.entered_target:
+                self.entered.set()
+        try:
+            if self.block is not None and not self.block.wait(timeout=10):
+                raise TimeoutError("predict block timed out")
+            if self.error is not None:
+                raise self.error
+            return RoutedPrediction(
+                alias=self.alias,
+                model_version=self.model_version,
+                prediction=self.prediction,
+                route=RouteConfig(alias=self.alias if self.alias.strip() else "champion"),
+                source=self.source,
+                fallback_reason=self.fallback_reason,
+                in_experiment=self.in_experiment,
+                exposure_recorded=self.exposure_recorded,
+                latency_ms=self.latency_ms,
+            )
+        finally:
+            with self._lock:
+                self._active -= 1
+
+    def track_conversion(
+        self,
+        identifier: str,
+        event: str,
+        value: ConversionValue | None = None,
+        metadata: Mapping[str, MetadataValue] | None = None,
+    ) -> bool:
+        if self.conversion_error is not None:
+            raise self.conversion_error
+        self.conversions.append((identifier, event, value, metadata))
+        if self._closed:
+            return False
+        return self.conversion_result
