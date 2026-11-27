@@ -29,15 +29,20 @@ from fastapi import FastAPI
 from mlflow import MlflowClient
 from pydantic import SecretStr
 
-from mlflow_flagsmith.adapters.flagsmith_admin import AdminCredential, FlagsmithAdminClient
+from mlflow_flagsmith.adapters.flagsmith_admin import (
+    AdminCredential,
+    FlagsmithAdminClient,
+    FlagsmithExperimentLookup,
+)
 from mlflow_flagsmith.adapters.mlflow_tags import MlflowAuditStore
+from mlflow_flagsmith.admin_models import NewExperiment
 from mlflow_flagsmith.audit_apply import WebhookHandler
 from mlflow_flagsmith.config import AuditSettings
 from mlflow_flagsmith.errors import FlagsmithAdminError
 from mlflow_flagsmith.webhook import create_webhook_router
 from tests.integration.flagsmith_sandbox import Sandbox, make_registry, make_sandbox
 
-pytestmark = [pytest.mark.integration, pytest.mark.timeout(60)]
+pytestmark = [pytest.mark.integration, pytest.mark.timeout(120)]
 
 SECRET = "whsec-integration"  # noqa: S105  (throwaway webhook secret, not a server credential)
 
@@ -53,11 +58,12 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _wait_for_payload(flag: str) -> dict[str, Any]:
-    """Return the newest queued FLAG_UPDATED body for ``flag``.
+def _wait_for_payload(flag: str, accept: Any = None) -> dict[str, Any]:
+    """Return the newest queued FLAG_UPDATED body for ``flag`` that ``accept`` allows.
 
     The audit log that triggers the webhook is delayed about a second
-    (``core/signals.py``), so this polls.
+    (``core/signals.py``), so this polls. ``accept`` receives the ``new_state`` object.
+    The default accept is the environment-default state whose challenger allocation is 20.
     """
     # Fixed SQL: the feature name is filtered in Python, not interpolated.
     query = (
@@ -106,13 +112,52 @@ def _wait_for_payload(flag: str) -> dict[str, Any]:
                 state = (payload.get("data") or {}).get("new_state") or {}
                 if (state.get("feature") or {}).get("name") != flag:
                     continue
-                if state.get("feature_segment") is not None or state.get("identity") is not None:
-                    continue
-                allocations = state.get("multivariate_feature_state_values") or []
-                if any(float(item.get("percentage_allocation") or 0) == 20 for item in allocations):
+                if accept is None:
+                    segment = state.get("feature_segment")
+                    if segment is not None or state.get("identity") is not None:
+                        continue
+                    allocations = state.get("multivariate_feature_state_values") or []
+                    matched = any(
+                        float(item.get("percentage_allocation") or 0) == 20 for item in allocations
+                    )
+                    if matched:
+                        return payload
+                elif accept(state):
                     return payload
         time.sleep(0.5)
     pytest.fail(f"Flagsmith did not queue a FLAG_UPDATED payload for {flag}. {last_error}")
+
+
+def _all_variants_zero(state: dict[str, Any]) -> bool:
+    if state.get("feature_segment") is not None or state.get("identity") is not None:
+        return False
+    allocations = state.get("multivariate_feature_state_values") or []
+    return bool(allocations) and all(
+        float(item.get("percentage_allocation") or 0) == 0 for item in allocations
+    )
+
+
+def _social_takes_all(state: dict[str, Any]) -> bool:
+    if state.get("feature_segment") is not None or state.get("identity") is not None:
+        return False
+    for item in state.get("multivariate_feature_state_values") or []:
+        option = item.get("multivariate_feature_option") or {}
+        if option.get("value") == "social" and float(item.get("percentage_allocation") or 0) == 100:
+            return True
+    return False
+
+
+def _post(port: int, payload: dict[str, Any]) -> None:
+    body = json.dumps(payload, sort_keys=True).encode()
+    signature = hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest()
+    response = requests.post(
+        f"http://127.0.0.1:{port}/webhooks/flagsmith",
+        data=body,
+        headers={"Content-Type": "application/json", "X-Flagsmith-Signature": signature},
+        timeout=10,
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["outcome"] == "applied"
 
 
 def test_flag_change_is_tagged_on_the_registered_model(
@@ -139,7 +184,14 @@ def test_flag_change_is_tagged_on_the_registered_model(
     )
     app = FastAPI()
     app.include_router(
-        create_webhook_router(WebhookHandler(settings, MlflowAuditStore(registry)), settings)
+        create_webhook_router(
+            WebhookHandler(
+                settings,
+                MlflowAuditStore(registry),
+                FlagsmithExperimentLookup(admin, sandbox.environment_key),
+            ),
+            settings,
+        )
     )
     config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
     server = uvicorn.Server(config)
@@ -197,6 +249,59 @@ def test_flag_change_is_tagged_on_the_registered_model(
         champion = registry.get_model_version_by_alias(model, "champion")
         assert champion.tags["flagsmith.allocation_pct"] == "70"
         assert champion.tags["flagsmith.flag_key"] == flag
+
+        created = admin.create_experiment(
+            sandbox.environment_key,
+            NewExperiment(
+                feature_id=feature.id,
+                name=f"{flag}-experiment",
+                hypothesis="cohort split",
+                control_value="champion",
+                rollout_percentage=40,
+                allocations={challenger.id: 50, social.id: 10},
+            ),
+        )
+        admin.start_experiment(sandbox.environment_key, created.id)
+        running = _wait_for_payload(flag, _all_variants_zero)
+        _post(port, running)
+        registered = registry.get_registered_model(model)
+        assert json.loads(registered.tags["flagsmith.split"]) == {
+            "challenger": 0,
+            "champion": 100,
+            "social": 0,
+        }
+        assert registered.tags["flagsmith.experiment.id"] == str(created.id)
+        assert registered.tags["flagsmith.experiment.status"] == "running"
+        assert registered.tags["flagsmith.experiment.rollout_pct"] == "40"
+        cohort = json.loads(registered.tags["flagsmith.experiment.split"])
+        assert cohort == {"challenger": 50, "champion": 40, "social": 10}
+        assert (
+            registry.get_model_version_by_alias(model, "challenger").tags[
+                "flagsmith.experiment.allocation_pct"
+            ]
+            == "50"
+        )
+        assert (
+            registry.get_model_version_by_alias(model, "champion").tags["flagsmith.allocation_pct"]
+            == "100"
+        )
+
+        admin.complete_experiment(sandbox.environment_key, created.id, "variant", social.id)
+        decided = _wait_for_payload(flag, _social_takes_all)
+        _post(port, decided)
+        registered = registry.get_registered_model(model)
+        assert json.loads(registered.tags["flagsmith.split"])["social"] == 100
+        assert registered.tags["flagsmith.experiment.status"] == "completed"
+        assert registered.tags["flagsmith.experiment.ended_at"]
+        assert json.loads(registered.tags["flagsmith.experiment.split"])["challenger"] == 50
+        social_version = registry.get_model_version_by_alias(model, "social")
+        assert social_version.tags["flagsmith.allocation_pct"] == "100"
+        assert (
+            registry.get_model_version_by_alias(model, "champion").tags[
+                "flagsmith.experiment.allocation_pct"
+            ]
+            == "0"
+        )
     finally:
         server.should_exit = True
         thread.join(timeout=5)
