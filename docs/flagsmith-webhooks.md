@@ -1,0 +1,79 @@
+# Flagsmith webhooks (verified on 2.295.2)
+
+Verified by reading the Flagsmith **2.295.2** image (`docker.flagsmith.com/flagsmith/flagsmith:2.295.2`, compose project `flagsmith-local`) and by calling the Admin API. Paths below are inside the image under `/app` unless noted. Other versions may differ.
+
+## Which webhooks exist
+
+| Scope | Model | Admin API | Events it receives |
+| --- | --- | --- | --- |
+| Environment | `environments/models.py` `Webhook` | `GET/POST /api/v1/environments/{api_key}/webhooks/` and `PUT/DELETE .../{id}/` (`environments/views.py` `WebhookViewSet`, serializer fields `id`, `url`, `enabled`, `secret`) | `FLAG_UPDATED`, `FLAG_DELETED`, and on versioned environments `NEW_VERSION_PUBLISHED` |
+| Organisation | `organisations/models.py` `OrganisationWebhook` | `GET/POST /api/v1/organisations/{id}/webhooks/` | The same flag events, plus `AUDIT_LOG_CREATED` for every audit log |
+
+`mlflow-flagsmith` registers an **environment** webhook. That is the delivery that carries the multivariate allocations. Organisation audit-log webhooks do not include the split; they are parsed and ignored (`reason=audit_log`).
+
+Both kinds are invoked from `webhooks/webhooks.py` (`call_environment_webhooks`, `call_organisation_webhooks`). A master API key can create environment webhooks. The URL must be `http` or `https` and must not resolve to a private, loopback, link-local, or reserved address (`core/validators.py` `validate_no_internal_address`, `core/network.py` `is_internal_address`). `SSRF_ALLOWED_HOSTS` defaults to empty (`app/settings/common.py`).
+
+## Event types
+
+`WebhookEventType` in `webhooks/webhooks.py`:
+
+| Event | When | `data` shape |
+| --- | --- | --- |
+| `FLAG_UPDATED` | A feature state goes live (`audit/signals/__init__.py` `trigger_feature_state_change_webhooks` → `features/tasks.py`) | `changed_by`, `timestamp`, `new_state`, optional `previous_state` |
+| `FLAG_DELETED` | A feature state is deleted (`features/tasks.py`; `new_state` is `null`, `previous_state` is the deleted state) | same keys |
+| `AUDIT_LOG_CREATED` | Any `AuditLog` row, organisation webhooks only (`audit/signals/__init__.py` `call_webhooks`) | the audit-log serializer: `id`, `created_date`, `log`, `author` (includes email), `environment`, `project`, `related_object_type`, `related_object_id` |
+| `NEW_VERSION_PUBLISHED` | A versioned environment publishes (`features/versioning/tasks.py`). Not sent to organisation webhooks | `uuid`, `feature` (`id`, `name`), `published_by` (includes email), `feature_states` |
+
+`webhooks/serializers.py` `WebhookSerializer` only *lists* `FLAG_UPDATED` and `AUDIT_LOG_CREATED` as choices, but `_call_webhooks` calls `is_valid(raise_exception=False)` and then posts `serializer.data`. On a validation failure DRF falls back to the initial payload, so `FLAG_DELETED` and `NEW_VERSION_PUBLISHED` are still delivered.
+
+The outer body is always `{"event_type": "...", "data": { ... }}`.
+
+### `new_state` / `previous_state`
+
+Built by `Webhook.generate_webhook_feature_state_data` in `environments/models.py`:
+
+- `feature`: `id`, `name`, `created_date`, `default_enabled`, `description`, `initial_value`, `type`, `project` (`id`, `name`)
+- `environment`: `id`, `name` (not the client API key)
+- `enabled`
+- `feature_state_value`: the control value (the default alias, for a flag this library synced)
+- `multivariate_feature_state_values[]`: `id`, `percentage_allocation`, `multivariate_feature_option` (`id`, `value`). The option **key is not included**; `value` is the alias because sync sets key and value to the same string
+- `identity`, `identity_identifier`: set for an identity override, otherwise `null`
+- `feature_segment`: set for a segment override (the experiment rollout lives here), otherwise `null`
+
+`changed_by` is the history user's **email**, or the master API key's **name**, or `""` (`features/tasks.py`, `webhooks/mappers.py` `user_or_key_to_changed_by`). `timestamp` is `history_date` formatted with `webhooks/constants.py` `WEBHOOK_DATETIME_FORMAT` (`%Y-%m-%dT%H:%M:%S.%fZ`).
+
+## Signature
+
+`core/constants.py`: header `X-Flagsmith-Signature`.
+
+`core/signing.py` `sign_payload`: HMAC-SHA256 hex digest (lowercase) of the exact JSON body. The body is `json.dumps(data, sort_keys=True, cls=DjangoJSONEncoder)` (`webhooks/webhooks.py`). Verify the raw request bytes; do not re-serialise. If `secret` is blank, the header is omitted.
+
+## Retries
+
+`app/settings/common.py`: `WEBHOOK_BACKOFF_RETRIES` defaults to **3**, `WEBHOOK_BACKOFF_BASE` defaults to **2**. `RETRY_WEBHOOKS` is true when `TASK_RUN_METHOD` is `TASK_PROCESSOR`, which this compose file sets.
+
+`call_webhook_with_failure_mail_after_retries` POSTs with a 10 second timeout and `allow_redirects=False`. Any non-2xx response or connection error is retried. The next attempt is delayed by `base ** try_count` seconds (2s, then 4s) and runs in the task processor. After the last failure an email is sent to the organisation's `webhook_notification_email`. A 2xx is success and is not retried. The receiver therefore answers 2xx for accepted, ignored, and stale deliveries, and 5xx only when MLflow could not be updated.
+
+## Experiment lifecycle
+
+There is no experiment-specific webhook event. Experiment writes show up only when they change a feature state (flag webhooks) or write an audit log (organisation webhooks).
+
+From `experimentation/services.py`:
+
+- **Create** (`apply_experiment_rollout`): the first rollout calls `_reset_default_allocations_to_control`, which writes the environment-default feature state with every variant weight at 0 (control gets the remainder, 100%). It also writes a **segment override** carrying the experiment weights. Each of those feature states becomes an audit log and then a `FLAG_UPDATED` (`feature_state_change_went_live`). The experiment row itself is an `AUDIT_LOG_CREATED` on organisation webhooks only (`related_object_type` `EXPERIMENT`).
+- **Start** (`transition_experiment_status`): updates the experiment row (organisation `AUDIT_LOG_CREATED`) and may delete a *previous* experiment's rollout segment. It does not rewrite the current experiment's allocations.
+- **Complete** (`_apply_rollout_decision`): `update_flag` sets the environment default to the decision (the chosen variant at 100%, or `enabled: false` for disable) and deletes the rollout segment override. Those feature-state writes emit `FLAG_UPDATED`.
+
+This receiver records **environment-default** states only (`identity` and `feature_segment` both null). Segment overrides, including the experiment cohort split, are ignored (`not_environment_default`). The environment-default rewrite on create (control at 100%) and on complete (the rollout decision) is what lands in MLflow. That matches the split `sync` and `experiment complete` leave behind for identities outside a cohort.
+
+Versioned environments (not the default here) also emit one `FLAG_UPDATED` per changed feature state in the same shape, then a `NEW_VERSION_PUBLISHED` summary. The summary is ignored (`summary_event`); the per-state `FLAG_UPDATED` is applied.
+
+## Container to host
+
+From inside the `flagsmith` container, `host.docker.internal` resolves to `192.168.65.254` (and an IPv6 ULA) and `is_internal_address` returns true. `POST /api/v1/environments/{key}/webhooks/` therefore rejects `http://host.docker.internal:<port>/...` with HTTP 400 (`URLs must not target internal or private network addresses`). A direct HTTP GET from the container to a server bound on the host **does** succeed, so the blocker is the SSRF check, not Docker networking. An unresolvable hostname such as `mlflow-flagsmith.invalid` passes the check (unresolvable hosts are not treated as internal) but the task processor then cannot connect.
+
+The integration test registers that rejection, points a webhook at `http://mlflow-flagsmith.invalid/...` so Flagsmith still builds a real `FLAG_UPDATED` body, reads that body out of `task_processor_task.serialized_args`, and posts it to the in-process receiver. See `tests/integration/test_webhook_audit.py`.
+
+## Tags this library writes
+
+Prefix `flagsmith.` on the model version the alias currently points at, and a summary on the registered model. See the README "Audit trail" section for the ordering rules, the actor hash, and what happens to a version that loses its alias.
