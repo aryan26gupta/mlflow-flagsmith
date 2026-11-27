@@ -188,3 +188,103 @@ class AdminSettings(BaseSettings):
         """Return ``project_id``, raising ``ConfigurationError`` if unset."""
         self.require("project_id")
         return int(self.project_id or 0)
+
+
+class AuditSettings(BaseSettings):
+    """Settings for the flag-change audit trail and the MLflow run context provider.
+
+    Read from ``MLFLOW_FLAGSMITH_*``. ``webhook_secret`` is the HMAC secret configured on
+    the Flagsmith environment webhook; it is a ``SecretStr`` and never appears in
+    ``repr``. Unsigned deliveries are rejected unless ``allow_unsigned`` is set, which is
+    a local-development escape hatch.
+
+    ``environment`` filters which deliveries are applied. The webhook payload carries the
+    environment **name** and numeric **id**, not the client API key, so this value is
+    matched against those two. Leave it unset to accept every environment.
+
+    ``audit_record_actor_raw`` defaults to false: the operator identity (``changed_by``,
+    often an email) is stored as a short hash. Set it true only when the registry is an
+    acceptable place for that raw identity. The raw value is never logged either way.
+    """
+
+    model_config = SettingsConfigDict(
+        env_prefix="MLFLOW_FLAGSMITH_",
+        extra="ignore",
+        frozen=True,
+    )
+
+    webhook_secret: SecretStr | None = None
+    allow_unsigned: bool = False
+    flag_key: str = Field(min_length=1)
+    model_name: str = Field(min_length=1)
+    default_alias: str = Field(default="champion", min_length=1)
+    aliases: Annotated[list[str] | None, NoDecode] = None
+    environment: str | None = None
+    environment_name: str | None = None
+    audit_record_actor_raw: bool = False
+    max_body_bytes: int = Field(default=1_048_576, ge=1)
+    webhook_path: str = "/webhooks/flagsmith"
+    context_fetch_split: bool = False
+    context_fetch_timeout_seconds: float = Field(default=0.5, gt=0, le=2)
+
+    @field_validator("webhook_secret")
+    @classmethod
+    def _blank_secret_is_unset(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None and not value.get_secret_value().strip():
+            return None
+        return value
+
+    @field_validator("environment", "environment_name")
+    @classmethod
+    def _blank_optional_is_unset(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped or None
+
+    @field_validator("webhook_path")
+    @classmethod
+    def _webhook_path(cls, value: str) -> str:
+        path = value.strip()
+        if not path.startswith("/") or any(char.isspace() for char in path):
+            raise ValueError("webhook_path must be an absolute path such as /webhooks/flagsmith")
+        return path
+
+    @field_validator("aliases", mode="before")
+    @classmethod
+    def _parse_aliases(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        text = value.strip()
+        if not text:
+            return None
+        if text.startswith("["):
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError as err:
+                raise ValueError(f"aliases is not valid JSON: {err}") from err
+        return [part.strip() for part in text.split(",") if part.strip()] or None
+
+    @model_validator(mode="after")
+    def _validate_aliases(self) -> AuditSettings:
+        if not self.aliases:
+            return self
+        if any(not alias.strip() for alias in self.aliases):
+            raise ValueError("aliases must not contain blank entries")
+        if len(set(self.aliases)) != len(self.aliases):
+            raise ValueError(f"aliases must be unique, got {self.aliases}")
+        return self
+
+    def known_environment_name(self) -> str | None:
+        """Name to put on a run, when one is configured without calling Flagsmith."""
+        if self.environment_name:
+            return self.environment_name
+        if self.environment and not self.environment.isdigit():
+            return self.environment
+        return None
+
+    def webhook_secret_text(self) -> str | None:
+        """Return the webhook secret, or ``None`` when unsigned mode is the only option."""
+        if self.webhook_secret is None:
+            return None
+        return self.webhook_secret.get_secret_value()
