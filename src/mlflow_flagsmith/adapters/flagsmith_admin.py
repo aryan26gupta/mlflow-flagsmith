@@ -21,6 +21,7 @@ from mlflow_flagsmith.admin_models import (
     STRING_OPTION_TYPE,
     Allocation,
     EnvironmentInfo,
+    EnvironmentWebhook,
     Experiment,
     ExperimentMetricRef,
     ExperimentResults,
@@ -369,6 +370,54 @@ class FlagsmithAdminClient:
         )
         return _parse_results(body)
 
+    # -- webhooks -----------------------------------------------------------------
+
+    def list_environment_webhooks(self, environment_key: str) -> tuple[EnvironmentWebhook, ...]:
+        body = self._request("GET", f"/environments/{environment_key}/webhooks/")
+        return tuple(_parse_webhook(item) for item in _as_list(body))
+
+    def create_environment_webhook(
+        self, environment_key: str, url: str, secret: str, *, enabled: bool = True
+    ) -> EnvironmentWebhook:
+        body = self._request_hiding(
+            secret,
+            "POST",
+            f"/environments/{environment_key}/webhooks/",
+            json={"url": url, "secret": secret, "enabled": enabled},
+        )
+        return _parse_webhook(body)
+
+    def update_environment_webhook(
+        self,
+        environment_key: str,
+        webhook_id: int,
+        url: str,
+        secret: str,
+        *,
+        enabled: bool = True,
+    ) -> EnvironmentWebhook:
+        # PUT with the full body: the same preference as feature states on this server.
+        body = self._request_hiding(
+            secret,
+            "PUT",
+            f"/environments/{environment_key}/webhooks/{webhook_id}/",
+            json={"url": url, "secret": secret, "enabled": enabled},
+        )
+        return _parse_webhook(body)
+
+    def _request_hiding(
+        self, secret: str, method: str, path: str, *, json: Mapping[str, Any]
+    ) -> Any:
+        try:
+            return self._request(method, path, json=json)
+        except FlagsmithAdminError as err:
+            if secret and secret in str(err):
+                message = str(err).replace(secret, "***")
+                raise err.__class__(
+                    message, status_code=err.status_code, method=err.method, path=err.path
+                ) from err
+            raise
+
     # -- transport ----------------------------------------------------------------
 
     def _request(
@@ -641,3 +690,16 @@ def _parse_results(body: Any) -> ExperimentResults | None:
         )
 
     return _parsed(build, results, "results")
+
+
+def _parse_webhook(item: Any) -> EnvironmentWebhook:
+    def build(d: Mapping[str, Any]) -> EnvironmentWebhook:
+        secret = d.get("secret")
+        return EnvironmentWebhook(
+            id=int(d["id"]),
+            url=str(d["url"]),
+            enabled=bool(d["enabled"]),
+            secret="" if secret is None else str(secret),
+        )
+
+    return _parsed(build, item, "webhook")

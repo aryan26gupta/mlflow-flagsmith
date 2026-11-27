@@ -91,6 +91,7 @@ def test_every_documented_command_parses() -> None:
         ["experiment", "status", "--output", "json"],
         ["warehouse", "ensure", "--overwrite"],
         ["doctor", "-v"],
+        ["webhook", "register", "--url", "https://example.com/hook"],
     ):
         parser.parse_args(argv)
 

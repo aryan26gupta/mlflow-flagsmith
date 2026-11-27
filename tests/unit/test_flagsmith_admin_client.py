@@ -494,3 +494,36 @@ def test_get_server_info_transport_error_and_redaction() -> None:
     with pytest.raises(FlagsmithAdminError) as caught:
         client.get_server_info()
     assert SECRET not in str(caught.value)
+
+
+WEBHOOK = {"id": 8, "url": "https://hooks.example.com/hook", "enabled": True, "secret": "whsec"}
+
+
+def test_environment_webhook_list_create_and_update() -> None:
+    client, session = make(
+        FakeResponse(200, [WEBHOOK]),
+        FakeResponse(201, WEBHOOK),
+        FakeResponse(200, {**WEBHOOK, "enabled": False}),
+    )
+    listed = client.list_environment_webhooks("env")
+    assert listed[0].id == 8
+    assert listed[0].secret == "whsec"  # noqa: S105
+    assert "whsec" not in repr(listed[0])
+    created = client.create_environment_webhook("env", WEBHOOK["url"], "whsec")
+    assert created.url == WEBHOOK["url"]
+    updated = client.update_environment_webhook("env", 8, WEBHOOK["url"], "whsec", enabled=False)
+    assert updated.enabled is False
+    assert session.calls[0]["method"] == "GET"
+    assert session.calls[0]["url"].endswith("/environments/env/webhooks/")
+    assert session.calls[1]["method"] == "POST"
+    assert session.calls[1]["json"]["secret"] == "whsec"  # noqa: S105
+    assert session.calls[2]["method"] == "PUT"
+    assert session.calls[2]["url"].endswith("/webhooks/8/")
+
+
+def test_webhook_errors_redact_the_webhook_secret() -> None:
+    client, _session = make(FakeResponse(400, {"detail": "bad url whsec-super"}))
+    with pytest.raises(FlagsmithAdminError) as caught:
+        client.create_environment_webhook("env", "http://x", "whsec-super")
+    assert "whsec-super" not in str(caught.value)
+    assert "***" in str(caught.value)

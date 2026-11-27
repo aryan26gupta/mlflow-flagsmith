@@ -1,4 +1,4 @@
-"""Command-line interface: ``sync``, ``experiment``, ``warehouse`` and ``doctor``.
+"""Command-line interface: ``sync``, ``experiment``, ``warehouse``, ``doctor`` and ``webhook``.
 
 Every mutating command is a **dry run** unless ``--apply`` is given: it prints the plan and
 exits ``3`` if changes are pending. Exit codes: ``0`` ok / applied, ``1`` error (including
@@ -58,6 +58,7 @@ from mlflow_flagsmith.sync import (
     render_desired_summary,
 )
 from mlflow_flagsmith.warehouse import WarehouseExecutor, plan_warehouse, read_assessment
+from mlflow_flagsmith.webhook_admin import register_webhook_command
 
 AdminFactory = Callable[[AdminSettings, AuthScheme], FlagsmithAdminPort]
 ReaderFactory = Callable[[AdminSettings], RegistryAliasReader]
@@ -209,6 +210,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     sub.add_parser("doctor", parents=[common], help="read-only health checks")
+
+    webhook = sub.add_parser("webhook", help="manage the Flagsmith audit webhook")
+    wh_sub = webhook.add_subparsers(dest="webhook_command", required=True, parser_class=_Parser)
+    register = wh_sub.add_parser(
+        "register",
+        parents=[common],
+        help="create or update the environment webhook (secret from "
+        "MLFLOW_FLAGSMITH_WEBHOOK_SECRET, never a flag)",
+    )
+    _apply_option(register)
+    register.add_argument("--url", required=True, help="http(s) URL Flagsmith should POST to")
+    register.add_argument(
+        "--allow-unsigned",
+        action="store_true",
+        help="register with no signing secret (local dev only)",
+    )
     return parser
 
 
@@ -283,6 +300,7 @@ def _dispatch(args: argparse.Namespace, settings: AdminSettings, deps: CliDeps, 
         "doctor": lambda: _cmd_doctor(args, settings, deps, out),
         "warehouse": lambda: _cmd_warehouse(args, settings, deps, out),
         "experiment": lambda: _cmd_experiment(args, settings, deps, out),
+        "webhook": lambda: _cmd_webhook(args, settings, deps, out),
     }
     return handlers[args.command]()
 
@@ -401,6 +419,16 @@ def _cmd_experiment(
     finally:
         admin.close()
     return _emit(args, out, f"experiment {command}", plan, result, f"experiment {command}")
+
+
+def _cmd_webhook(
+    args: argparse.Namespace, settings: AdminSettings, deps: CliDeps, out: TextIO
+) -> int:
+    admin = deps.admin(settings, args.auth)
+    try:
+        return register_webhook_command(args, settings, admin, out)
+    finally:
+        admin.close()
 
 
 def _plan_experiment(args: argparse.Namespace, settings: AdminSettings, ctx: Any) -> Plan:

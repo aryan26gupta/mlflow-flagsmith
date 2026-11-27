@@ -168,3 +168,19 @@ class ServerInfo:
     version: str | None
     experimentation_enabled: bool | None
     is_saas: bool | None
+
+
+@dataclass(frozen=True, repr=False)
+class EnvironmentWebhook:
+    """An environment webhook. ``secret`` is omitted from ``repr``."""
+
+    id: int
+    url: str
+    enabled: bool
+    secret: str
+
+    def __repr__(self) -> str:
+        return (
+            f"EnvironmentWebhook(id={self.id}, url={self.url!r}, "
+            f"enabled={self.enabled}, secret='***')"
+        )
