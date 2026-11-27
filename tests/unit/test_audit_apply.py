@@ -9,10 +9,11 @@ import pytest
 from pydantic import SecretStr
 from structlog.testing import capture_logs
 
+from mlflow_flagsmith.admin_models import ExperimentCohort
 from mlflow_flagsmith.audit import TAG_ACTIVE_VERSIONS, TAG_ALIAS_REMOVED_AT, TAG_CHANGED_BY
 from mlflow_flagsmith.audit_apply import WebhookHandler
 from mlflow_flagsmith.config import AuditSettings
-from mlflow_flagsmith.errors import RegistryReadError, WebhookSignatureError
+from mlflow_flagsmith.errors import FlagsmithAdminError, RegistryReadError, WebhookSignatureError
 from tests.unit.test_audit import EMAIL, SECRET, _flag_body, _sign
 
 MODEL = "sentiment-classifier"
@@ -176,6 +177,147 @@ def test_ignored_other_flag_does_not_touch_the_registry() -> None:
     assert outcome.outcome == "ignored"
     assert outcome.reason == "other_flag"
     assert store.model_tags == {}
+
+
+class FakeLookup:
+    def __init__(
+        self, cohorts: tuple[ExperimentCohort, ...] = (), error: Exception | None = None
+    ) -> None:
+        self.cohorts = cohorts
+        self.error = error
+        self.calls = 0
+
+    def experiments_for_feature(self, feature_name: str) -> tuple[ExperimentCohort, ...]:
+        assert feature_name == "sentiment-routing"
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        return self.cohorts
+
+
+def _cohort(**overrides: object) -> ExperimentCohort:
+    values: dict[str, object] = {
+        "experiment_id": 9,
+        "name": "sentiment-routing-experiment",
+        "feature_name": "sentiment-routing",
+        "status": "running",
+        "rollout_percentage": 40.0,
+        "control_value": "champion",
+        "variants": (("challenger", 50.0), ('{"alias": "social"}', 10.0)),
+        "ended_at": None,
+    }
+    values.update(overrides)
+    return ExperimentCohort(**values)  # type: ignore[arg-type]
+
+
+def test_active_experiment_is_tagged_beside_the_control_default() -> None:
+    store = FakeStore()
+    lookup = FakeLookup((_cohort(),))
+    body = _flag_body(variants={"challenger": 0, "social": 0})
+    with capture_logs() as logs:
+        outcome = WebhookHandler(_settings(), store, lookup).handle(body, _sign(body))
+    assert outcome.outcome == "applied"
+    assert json.loads(store.model_tags["flagsmith.split"]) == {
+        "challenger": 0,
+        "champion": 100,
+        "social": 0,
+    }
+    assert json.loads(store.model_tags["flagsmith.experiment.split"]) == {
+        "challenger": 50,
+        "champion": 40,
+        "social": 10,
+    }
+    assert store.model_tags["flagsmith.experiment.status"] == "running"
+    assert store.model_tags["flagsmith.experiment.id"] == "9"
+    assert store.model_tags["flagsmith.experiment.rollout_pct"] == "40"
+    assert store.model_tags["flagsmith.experiment.ended_at"] == ""
+    assert store.version_tags["1"]["flagsmith.allocation_pct"] == "100"
+    assert store.version_tags["1"]["flagsmith.experiment.allocation_pct"] == "40"
+    assert store.version_tags["2"]["flagsmith.experiment.allocation_pct"] == "50"
+    assert '{"alias"' not in json.dumps(store.model_tags)
+    assert '{"alias"' not in json.dumps(logs)
+
+
+def test_lookup_failure_writes_nothing_so_the_delivery_can_retry() -> None:
+    store = FakeStore()
+    lookup = FakeLookup(error=FlagsmithAdminError("timed out"))
+    body = _flag_body()
+    with pytest.raises(FlagsmithAdminError):
+        WebhookHandler(_settings(), store, lookup).handle(body, _sign(body))
+    assert store.model_tags == {}
+    assert store.version_tags == {}
+
+
+def test_duplicate_default_still_records_a_missing_experiment() -> None:
+    store = FakeStore()
+    body = _flag_body(variants={"challenger": 0, "social": 0})
+    assert WebhookHandler(_settings(), store).handle(body, _sign(body)).outcome == "applied"
+    assert "flagsmith.experiment.status" not in store.model_tags
+    outcome = WebhookHandler(_settings(), store, FakeLookup((_cohort(),))).handle(body, _sign(body))
+    assert outcome.outcome == "applied"
+    assert store.model_tags["flagsmith.experiment.status"] == "running"
+    assert store.version_tags["1"]["flagsmith.allocation_pct"] == "100"
+
+
+def test_completing_an_experiment_marks_the_cohort_and_rewrites_the_default() -> None:
+    store = FakeStore()
+    body = _flag_body(variants={"challenger": 0, "social": 0})
+    handler = WebhookHandler(_settings(), store, FakeLookup((_cohort(),)))
+    assert handler.handle(body, _sign(body)).outcome == "applied"
+    completed = _cohort(status="completed", rollout_percentage=None, variants=(), ended_at="t")
+    later = json.loads(_flag_body(variants={"challenger": 0, "social": 100}))
+    later["data"]["timestamp"] = "2021-06-18T09:00:00.000000Z"
+    encoded = json.dumps(later).encode()
+    outcome = WebhookHandler(_settings(), store, FakeLookup((completed,))).handle(
+        encoded, _sign(encoded)
+    )
+    assert outcome.outcome == "applied"
+    assert store.model_tags["flagsmith.experiment.status"] == "completed"
+    assert store.model_tags["flagsmith.experiment.ended_at"].startswith("2021-06-18T09:00:00")
+    assert json.loads(store.model_tags["flagsmith.experiment.split"])["challenger"] == 50
+    assert store.version_tags["1"]["flagsmith.experiment.allocation_pct"] == "0"
+    assert store.version_tags["3"]["flagsmith.allocation_pct"] == "100"
+    assert json.loads(store.model_tags["flagsmith.split"])["social"] == 100
+
+
+def test_stale_delivery_does_not_consult_the_experiment_lookup() -> None:
+    store = FakeStore()
+    store.model_tags["flagsmith.last_change_at"] = "2022-01-01T00:00:00.000000Z"
+    lookup = FakeLookup(error=FlagsmithAdminError("should not be called"))
+    body = _flag_body()
+    outcome = WebhookHandler(_settings(), store, lookup).handle(body, _sign(body))
+    assert outcome.outcome == "stale"
+    assert lookup.calls == 0
+
+
+def test_experiment_segment_payload_records_the_cohort_only() -> None:
+    store = FakeStore()
+    body = _flag_body(
+        segment={
+            "segment": {"id": 3, "name": "experiment-9-rollout", "description": ""},
+            "priority": 2,
+        },
+        variants={"challenger": 50, "social": 10},
+    )
+    outcome = WebhookHandler(_settings(), store, FakeLookup((_cohort(),))).handle(body, _sign(body))
+    assert outcome.outcome == "applied"
+    assert "flagsmith.split" not in store.model_tags
+    assert store.model_tags["flagsmith.experiment.rollout_pct"] == "40"
+    assert json.loads(store.model_tags["flagsmith.experiment.split"])["social"] == 10
+
+
+def test_unparsable_value_is_marked_invalid_and_not_logged() -> None:
+    store = FakeStore()
+    body = _flag_body(variants={"{": 15, "challenger": 20})
+    with capture_logs() as logs:
+        assert _handle(store, body) == "applied"
+    split = json.loads(store.model_tags["flagsmith.split"])
+    assert split["invalid"] == 15
+    assert split["challenger"] == 20
+    assert "{" not in split
+    rendered = json.dumps(logs)
+    assert "audit.invalid_flag_value" in rendered
+    assert rendered.count("{") == rendered.count("}")
 
 
 def test_unresolved_alias_still_records_the_split() -> None:

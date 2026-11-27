@@ -10,13 +10,15 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-from collections.abc import Mapping
+import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Literal
 
 from mlflow_flagsmith.errors import WebhookPayloadError, WebhookSignatureError
 from mlflow_flagsmith.identity import identity_hash
+from mlflow_flagsmith.sync import alias_of_value
 
 SIGNATURE_HEADER = "X-Flagsmith-Signature"
 
@@ -33,6 +35,21 @@ TAG_SOURCE = "flagsmith.source"
 TAG_ALIAS_REMOVED_AT = "flagsmith.alias_removed_at"
 TAG_SPLIT = "flagsmith.split"
 TAG_ACTIVE_VERSIONS = "flagsmith.active_versions"
+TAG_EXPERIMENT_ALLOCATION = "flagsmith.experiment.allocation_pct"
+TAG_EXPERIMENT_ID = "flagsmith.experiment.id"
+TAG_EXPERIMENT_STATUS = "flagsmith.experiment.status"
+TAG_EXPERIMENT_SPLIT = "flagsmith.experiment.split"
+TAG_EXPERIMENT_ROLLOUT = "flagsmith.experiment.rollout_pct"
+TAG_EXPERIMENT_LAST_CHANGE_AT = "flagsmith.experiment.last_change_at"
+TAG_EXPERIMENT_CHANGE_ID = "flagsmith.experiment.change_id"
+TAG_EXPERIMENT_ENDED_AT = "flagsmith.experiment.ended_at"
+TAG_EXPERIMENT_ACTIVE_VERSIONS = "flagsmith.experiment.active_versions"
+
+INVALID_ALIAS = "invalid"
+"""Stored in place of a flag value the router cannot parse. Never a raw JSON blob."""
+
+OPEN_EXPERIMENT_STATUSES = frozenset({"created", "running", "paused"})
+_EXPERIMENT_SEGMENT = re.compile(r"^experiment-(\d+)-rollout$")
 TAG_MODEL_NAME = "flagsmith.model_name"
 TAG_DEFAULT_ALIAS = "flagsmith.default_alias"
 TAG_ALIASES = "flagsmith.aliases"
@@ -109,6 +126,8 @@ class FlagState:
     allocations: tuple[VariantAllocation, ...]
     identity_set: bool
     segment_set: bool
+    segment_name: str | None
+    experiment_id: int | None
 
     def __repr__(self) -> str:
         return (
@@ -219,7 +238,36 @@ class Ignore:
     reason: str
 
 
-Decision = AuditRecord | Ignore
+@dataclass(frozen=True, repr=False)
+class ExperimentRecord:
+    """A cohort split from an experiment rollout segment, when the payload carries one.
+
+    Flagsmith 2.295.2 does not put this segment on the environment webhook. The handler
+    records the cohort from the admin API instead, and uses this record only if a
+    delivery does include ``feature_segment.segment.name == experiment-{id}-rollout``.
+    """
+
+    experiment_id: int
+    closing: bool
+    flag_key: str
+    enabled: bool
+    changed_at: datetime
+    timestamp: str
+    change_id: str
+    source: str
+    actor: str
+    actor_hash: str
+    environment_label: str
+    allocations: tuple[AliasAllocation, ...]
+
+    def __repr__(self) -> str:
+        return (
+            f"ExperimentRecord(experiment_id={self.experiment_id}, closing={self.closing}, "
+            f"change_id={self.change_id!r}, actor='***')"
+        )
+
+
+Decision = AuditRecord | ExperimentRecord | Ignore
 
 
 def parse_webhook(body: bytes) -> ParsedEvent:
@@ -295,6 +343,50 @@ def delivery_disposition(
     if stored_at is not None and record.changed_at < stored_at:
         return "stale"
     return "apply"
+
+
+def experiment_id_from_segment_name(name: str) -> int | None:
+    """Return the id in ``experiment-{id}-rollout``, the system segment Flagsmith creates."""
+    match = _EXPERIMENT_SEGMENT.fullmatch(name)
+    if match is None:
+        return None
+    return int(match.group(1))
+
+
+def route_alias(value: str | None, *, fallback: str | None) -> str:
+    """Map a flag value to the alias the router would serve.
+
+    A missing value uses ``fallback`` (the control default). A value
+    ``parse_flag_value`` rejects becomes :data:`INVALID_ALIAS`, so a JSON blob is never
+    stored as an alias name.
+    """
+    if value is None or not value.strip():
+        return fallback if fallback is not None else INVALID_ALIAS
+    parsed = alias_of_value(value)
+    return parsed if parsed is not None else INVALID_ALIAS
+
+
+def allocations_from_values(
+    *,
+    control_value: str | None,
+    variant_values: Sequence[tuple[str | None, float]],
+    default_alias: str,
+) -> tuple[AliasAllocation, ...]:
+    """Build alias allocations from raw flag values, using :func:`route_alias`."""
+    buckets: dict[str, float] = {}
+    for value, percentage in variant_values:
+        name = route_alias(value, fallback=None)
+        buckets[name] = buckets.get(name, 0.0) + percentage
+    control_name = route_alias(control_value, fallback=default_alias)
+    percentages = split_percentages(
+        control_value=control_name,
+        variant_percentages=buckets,
+        default_alias=default_alias,
+    )
+    return tuple(
+        AliasAllocation(alias, percentage, alias == control_name)
+        for alias, percentage in sorted(percentages.items())
+    )
 
 
 def split_percentages(
@@ -373,7 +465,7 @@ def _decide_flag(
         return Ignore(_IGNORE_OTHER_FLAG)
     if not _label_matches(environment, state.environment_name, state.environment_id):
         return Ignore(_IGNORE_OTHER_ENVIRONMENT)
-    if state.identity_set or state.segment_set:
+    if state.identity_set:
         return Ignore(_IGNORE_NOT_DEFAULT)
     deleted = event.event_type == FLAG_DELETED
     allocations = _allocations(state, default_alias=default_alias, zero=deleted)
@@ -381,35 +473,76 @@ def _decide_flag(
     actor = event.changed_by if record_actor_raw and event.changed_by else actor_hash
     feature_id = state.feature_id if state.feature_id is not None else state.feature_name
     env_id = state.environment_id if state.environment_id is not None else ""
+    label = state.environment_name or (
+        str(state.environment_id) if state.environment_id is not None else ""
+    )
+    if state.experiment_id is not None:
+        return ExperimentRecord(
+            experiment_id=state.experiment_id,
+            closing=deleted,
+            flag_key=flag_key,
+            enabled=False if deleted else state.enabled,
+            changed_at=event.changed_at,
+            timestamp=format_timestamp(event.changed_at),
+            change_id=_change_id(
+                event.event_type,
+                env_id,
+                feature_id,
+                f"experiment-{state.experiment_id}",
+                event.timestamp_raw,
+                allocations=allocations,
+            ),
+            source=event.event_type,
+            actor=actor,
+            actor_hash=actor_hash,
+            environment_label=label,
+            allocations=allocations,
+        )
+    if state.segment_set:
+        return Ignore(_IGNORE_NOT_DEFAULT)
     return AuditRecord(
         flag_key=flag_key,
         enabled=False if deleted else state.enabled,
         changed_at=event.changed_at,
         timestamp=format_timestamp(event.changed_at),
-        change_id=f"{event.event_type}:{env_id}:{feature_id}:{event.timestamp_raw}",
+        change_id=_change_id(
+            event.event_type, env_id, feature_id, event.timestamp_raw, allocations=allocations
+        ),
         source=event.event_type,
         actor=actor,
         actor_hash=actor_hash,
-        environment_label=state.environment_name
-        or (str(state.environment_id) if state.environment_id is not None else ""),
+        environment_label=label,
         allocations=allocations,
     )
+
+
+def _change_id(*parts: object, allocations: tuple[AliasAllocation, ...]) -> str:
+    """Identity of one flag state.
+
+    The trailing fingerprint is the split. Flagsmith's task reads the latest history
+    when it runs, so two different states can share a timestamp. A retry of the same
+    body keeps the same id; a different split does not.
+    """
+    fingerprint = hashlib.sha256(split_json(allocations).encode()).hexdigest()[:12]
+    body = ":".join(str(part) for part in parts)
+    return f"{body}:{fingerprint}"
 
 
 def _allocations(
     state: FlagState, *, default_alias: str, zero: bool
 ) -> tuple[AliasAllocation, ...]:
+    control_name = route_alias(state.control_value, fallback=default_alias)
+    buckets = _variant_buckets(state)
     if zero:
-        names = _variant_buckets(state)
-        control_name = state.control_value if state.control_value else default_alias
-        names.setdefault(control_name, 0.0)
-        return tuple(AliasAllocation(alias, 0.0, alias == control_name) for alias in sorted(names))
+        buckets.setdefault(control_name, 0.0)
+        return tuple(
+            AliasAllocation(alias, 0.0, alias == control_name) for alias in sorted(buckets)
+        )
     percentages = split_percentages(
-        control_value=state.control_value,
-        variant_percentages=_variant_buckets(state),
+        control_value=control_name,
+        variant_percentages=buckets,
         default_alias=default_alias,
     )
-    control_name = state.control_value if state.control_value else default_alias
     return tuple(
         AliasAllocation(alias, percentage, alias == control_name)
         for alias, percentage in sorted(percentages.items())
@@ -419,9 +552,7 @@ def _allocations(
 def _variant_buckets(state: FlagState) -> dict[str, float]:
     buckets: dict[str, float] = {}
     for allocation in state.allocations:
-        name = allocation.value or (
-            f"option:{allocation.option_id}" if allocation.option_id is not None else "option"
-        )
+        name = route_alias(allocation.value, fallback=None)
         buckets[name] = buckets.get(name, 0.0) + allocation.percentage
     return buckets
 
@@ -488,7 +619,36 @@ def _parse_state(value: Mapping[str, object], *, label: str) -> FlagState:
         identity_set=value.get("identity") is not None
         or _present_text(value.get("identity_identifier")),
         segment_set=value.get("feature_segment") is not None,
+        segment_name=_segment_name(value.get("feature_segment"), label),
+        experiment_id=_experiment_id(value.get("feature_segment"), label),
     )
+
+
+def _segment_name(value: object, label: str) -> str | None:
+    segment = _segment_object(value, label)
+    if segment is None:
+        return None
+    return _optional_str(segment.get("name"), f"{label}.feature_segment.segment.name")
+
+
+def _experiment_id(value: object, label: str) -> int | None:
+    name = _segment_name(value, label)
+    if name is None:
+        return None
+    return experiment_id_from_segment_name(name)
+
+
+def _segment_object(value: object, label: str) -> Mapping[str, object] | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise WebhookPayloadError(f"{label}.feature_segment must be an object")
+    segment = value.get("segment")
+    if segment is None:
+        return {}
+    if not isinstance(segment, dict):
+        raise WebhookPayloadError(f"{label}.feature_segment.segment must be an object")
+    return segment
 
 
 def _parse_variants(value: object, *, label: str) -> tuple[VariantAllocation, ...]:

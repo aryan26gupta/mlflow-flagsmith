@@ -10,6 +10,7 @@ from mlflow_flagsmith.admin_models import (
     EnvironmentInfo,
     EnvironmentWebhook,
     Experiment,
+    ExperimentCohort,
     ExperimentResults,
     Feature,
     FeatureEnvState,
@@ -303,4 +304,19 @@ class ModelAuditStore(Protocol):
 
     def resolve_alias(self, model_name: str, alias: str) -> str | None:
         """Return the version ``alias`` points at, or ``None`` if the alias is absent."""
+        ...
+
+
+class ExperimentLookup(Protocol):
+    """Reads experiments for one feature so a flag webhook can record the cohort.
+
+    The environment webhook on Flagsmith 2.295.2 does not carry the experiment segment
+    override (see ``docs/flagsmith-webhooks.md``). Implementations raise
+    ``FlagsmithAdminError`` when the admin API cannot be reached, so the webhook
+    answers 500 and Flagsmith retries. A feature with no experiments returns an empty
+    tuple.
+    """
+
+    def experiments_for_feature(self, feature_name: str) -> tuple[ExperimentCohort, ...]:
+        """Return every experiment on ``feature_name``, active ones with their rollout."""
         ...

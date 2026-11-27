@@ -13,7 +13,9 @@ import pytest
 from mlflow_flagsmith.audit import (
     FLAG_DELETED,
     FLAG_UPDATED,
+    INVALID_ALIAS,
     AuditRecord,
+    ExperimentRecord,
     FlagChangeEvent,
     Ignore,
     decide,
@@ -243,7 +245,8 @@ def test_flag_updated_multivariate_split_and_actor_hash() -> None:
     control = next(item for item in record.allocations if item.is_control)
     assert control.alias == "champion"
     assert record.environment_label == "production"
-    assert record.change_id == f"{FLAG_UPDATED}:7:4:{TS}"
+    assert record.change_id.startswith(f"{FLAG_UPDATED}:7:4:{TS}:")
+    assert len(record.change_id.rsplit(":", 1)[-1]) == 12
     assert record.changed_at == datetime(2021, 6, 18, 7, 50, 26, 595298, tzinfo=timezone.utc)
 
 
@@ -297,6 +300,63 @@ def test_ignored_flag_events(kwargs: dict[str, Any], reason: str) -> None:
     )
     assert isinstance(decision, Ignore)
     assert decision.reason == reason
+
+
+@pytest.mark.parametrize(
+    ("control", "variants", "expected"),
+    [
+        (
+            "champion",
+            {"challenger": 20, "social": 10},
+            {"champion": 70, "challenger": 20, "social": 10},
+        ),
+        (
+            '{"alias": "champion"}',
+            {'{"alias": "social", "min_confidence": 0.2}': 10, "challenger": 20},
+            {"champion": 70, "challenger": 20, "social": 10},
+        ),
+        ("champion", {"{": 15}, {"champion": 85, INVALID_ALIAS: 15}),
+        ("champion", {"[1, 2]": 15}, {"champion": 85, INVALID_ALIAS: 15}),
+        ('{"nope": true}', {"challenger": 20}, {INVALID_ALIAS: 80, "challenger": 20}),
+        ("", {"challenger": 25}, {"champion": 75, "challenger": 25}),
+    ],
+)
+def test_flag_values_use_the_router_parser(
+    control: str, variants: dict[str, float], expected: dict[str, float]
+) -> None:
+    record = _record(_flag_body(control=control or None, variants=variants))
+    assert {item.alias: item.percentage for item in record.allocations} == expected
+    assert INVALID_ALIAS == "invalid"
+    raw = json.dumps(variants)
+    assert record.change_id.count("{") == 0
+    assert raw not in record.change_id
+
+
+def test_experiment_segment_is_recorded_and_other_segments_stay_ignored() -> None:
+    body = _flag_body(
+        segment={
+            "segment": {"id": 3, "name": "experiment-9-rollout", "description": ""},
+            "priority": 1,
+        }
+    )
+    decision = decide(
+        parse_webhook(body),
+        flag_key=FLAG,
+        environment=None,
+        default_alias="champion",
+        record_actor_raw=False,
+    )
+    assert isinstance(decision, ExperimentRecord)
+    assert decision.experiment_id == 9 and decision.closing is False
+    assert {item.alias: item.percentage for item in decision.allocations}["challenger"] == 20
+    other = decide(
+        parse_webhook(_flag_body(segment={"segment": {"id": 1, "name": "beta-users"}})),
+        flag_key=FLAG,
+        environment=None,
+        default_alias="champion",
+        record_actor_raw=False,
+    )
+    assert isinstance(other, Ignore) and other.reason == "not_environment_default"
 
 
 def test_environment_filter_accepts_name_or_numeric_id() -> None:

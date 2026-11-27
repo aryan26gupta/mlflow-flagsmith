@@ -12,7 +12,10 @@ from datetime import datetime
 
 import structlog
 
+from mlflow_flagsmith.admin_models import ExperimentCohort
 from mlflow_flagsmith.audit import (
+    INVALID_ALIAS,
+    OPEN_EXPERIMENT_STATUSES,
     TAG_ACTIVE_VERSIONS,
     TAG_ALIAS,
     TAG_ALIAS_REMOVED_AT,
@@ -21,14 +24,26 @@ from mlflow_flagsmith.audit import (
     TAG_CHANGED_BY,
     TAG_ENABLED,
     TAG_ENVIRONMENT,
+    TAG_EXPERIMENT_ACTIVE_VERSIONS,
+    TAG_EXPERIMENT_ALLOCATION,
+    TAG_EXPERIMENT_CHANGE_ID,
+    TAG_EXPERIMENT_ENDED_AT,
+    TAG_EXPERIMENT_ID,
+    TAG_EXPERIMENT_LAST_CHANGE_AT,
+    TAG_EXPERIMENT_ROLLOUT,
+    TAG_EXPERIMENT_SPLIT,
+    TAG_EXPERIMENT_STATUS,
     TAG_FLAG_KEY,
     TAG_LAST_CHANGE_AT,
     TAG_SOURCE,
     TAG_SPLIT,
     AliasAllocation,
     AuditRecord,
+    Disposition,
+    ExperimentRecord,
     Ignore,
     OutcomeName,
+    allocations_from_values,
     decide,
     delivery_disposition,
     format_pct,
@@ -39,7 +54,7 @@ from mlflow_flagsmith.audit import (
 )
 from mlflow_flagsmith.config import AuditSettings
 from mlflow_flagsmith.errors import RegistryReadError, WebhookPayloadError
-from mlflow_flagsmith.ports import ModelAuditStore
+from mlflow_flagsmith.ports import ExperimentLookup, ModelAuditStore
 
 
 @dataclass(frozen=True)
@@ -58,11 +73,13 @@ class WebhookHandler:
         self,
         settings: AuditSettings,
         store: ModelAuditStore,
+        experiments: ExperimentLookup | None = None,
         *,
         logger: structlog.stdlib.BoundLogger | None = None,
     ) -> None:
         self._settings = settings
         self._store = store
+        self._experiments = experiments
         self._log = logger or structlog.get_logger(__name__)
 
     def handle(self, body: bytes, signature: str | None) -> WebhookOutcome:
@@ -95,7 +112,10 @@ class WebhookHandler:
                 "webhook.ignored", reason=decision.reason, flag_key=self._settings.flag_key
             )
             return WebhookOutcome("ignored", reason=decision.reason)
-        outcome = self._apply_if_current(decision)
+        if isinstance(decision, ExperimentRecord):
+            outcome = self._apply_segment_experiment(decision)
+        else:
+            outcome = self._apply_if_current(decision)
         self._log.info(
             "webhook.handled",
             outcome=outcome.outcome,
@@ -108,15 +128,102 @@ class WebhookHandler:
 
     def _apply_if_current(self, record: AuditRecord) -> WebhookOutcome:
         model = self._settings.model_name
-        stored_id = self._store.get_registered_model_tag(model, TAG_CHANGE_ID)
-        stored_at = _stored_time(
-            self._store.get_registered_model_tag(model, TAG_LAST_CHANGE_AT), self._log
+        disposition = delivery_disposition(
+            record,
+            stored_change_id=self._store.get_registered_model_tag(model, TAG_CHANGE_ID),
+            stored_at=_stored_time(
+                self._store.get_registered_model_tag(model, TAG_LAST_CHANGE_AT), self._log
+            ),
         )
-        disposition = delivery_disposition(record, stored_change_id=stored_id, stored_at=stored_at)
-        if disposition != "apply":
-            return WebhookOutcome(disposition, change_id=record.change_id)
-        _write_record(record, self._store, model, self._log)
-        return WebhookOutcome("applied", change_id=record.change_id)
+        if disposition == "stale":
+            return WebhookOutcome("stale", change_id=record.change_id)
+        # Look up before writing the default high-water mark. A failure here is retryable
+        # and must not leave the default change recorded without the cohort.
+        experiment_outcome = self._sync_experiment_from_lookup(record)
+        if disposition == "apply":
+            _write_record(record, self._store, model, self._log)
+            return WebhookOutcome("applied", change_id=record.change_id)
+        if experiment_outcome == "applied":
+            return WebhookOutcome("applied", change_id=record.change_id)
+        return WebhookOutcome(disposition, change_id=record.change_id)
+
+    def _apply_segment_experiment(self, record: ExperimentRecord) -> WebhookOutcome:
+        """Record a cohort that arrived on the webhook itself.
+
+        Ordering uses the experiment namespace only. The environment-default tags stay
+        as they were: this state is not what identities outside the cohort receive.
+        """
+        model = self._settings.model_name
+        stored_at = _stored_time(
+            self._store.get_registered_model_tag(model, TAG_EXPERIMENT_LAST_CHANGE_AT), self._log
+        )
+        if stored_at is not None and record.changed_at < stored_at:
+            return WebhookOutcome("stale", change_id=record.change_id)
+        cohort = self._matching_cohort(record.experiment_id, record.flag_key)
+        closing = record.closing or (cohort is not None and cohort.status == "completed")
+        if closing:
+            outcome = _mark_experiment_completed(
+                record, cohort, self._store, model, self._log, allocations=record.allocations
+            )
+        else:
+            status = cohort.status if cohort is not None else "running"
+            rollout = cohort.rollout_percentage if cohort is not None else None
+            outcome = _write_experiment(
+                record,
+                self._store,
+                model,
+                self._log,
+                experiment_id=record.experiment_id,
+                status=status,
+                rollout_percentage=rollout,
+                allocations=record.allocations,
+                ended_at="",
+            )
+        return WebhookOutcome(outcome, change_id=record.change_id)
+
+    def _sync_experiment_from_lookup(self, record: AuditRecord) -> OutcomeName | None:
+        """Record the cohort the admin API currently has for this flag.
+
+        Returns the experiment-namespace disposition, or ``None`` when there is nothing
+        to record. Raises ``FlagsmithAdminError`` when the lookup cannot be completed.
+        """
+        if self._experiments is None:
+            self._log.warning("webhook.experiment_lookup_unavailable", flag_key=record.flag_key)
+            return None
+        cohorts = self._experiments.experiments_for_feature(record.flag_key)
+        active = [cohort for cohort in cohorts if cohort.status in OPEN_EXPERIMENT_STATUSES]
+        if active:
+            cohort = max(active, key=lambda item: item.experiment_id)
+            allocations = allocations_from_values(
+                control_value=cohort.control_value,
+                variant_values=cohort.variants,
+                default_alias=self._settings.default_alias,
+            )
+            return _write_experiment(
+                record,
+                self._store,
+                self._settings.model_name,
+                self._log,
+                experiment_id=cohort.experiment_id,
+                status=cohort.status,
+                rollout_percentage=cohort.rollout_percentage,
+                allocations=allocations,
+                ended_at="",
+            )
+        if not _experiment_is_open(self._store, self._settings.model_name):
+            return None
+        completed = [cohort for cohort in cohorts if cohort.status == "completed"]
+        latest = max(completed, key=lambda item: item.experiment_id) if completed else None
+        return _mark_experiment_completed(
+            record, latest, self._store, self._settings.model_name, self._log, allocations=None
+        )
+
+    def _matching_cohort(self, experiment_id: int, feature_name: str) -> ExperimentCohort | None:
+        if self._experiments is None:
+            self._log.warning("webhook.experiment_lookup_unavailable", flag_key=feature_name)
+            return None
+        cohorts = self._experiments.experiments_for_feature(feature_name)
+        return next((item for item in cohorts if item.experiment_id == experiment_id), None)
 
 
 def _stored_time(value: str | None, log: structlog.stdlib.BoundLogger) -> datetime | None:
@@ -143,6 +250,7 @@ def _write_record(
             continue
         by_version.setdefault(version, []).append(allocation)
 
+    _warn_invalid(record.allocations, log)
     common = _common_tags(record)
     for version, allocations in by_version.items():
         store.set_model_version_tags(
@@ -198,6 +306,149 @@ def _live_version_tags(
     names = sorted({item.alias for item in allocations})
     percentage = sum(item.percentage for item in allocations)
     return {TAG_ALIAS: ",".join(names), TAG_ALLOCATION_PCT: format_pct(percentage)}
+
+
+def _write_experiment(
+    record: AuditRecord | ExperimentRecord,
+    store: ModelAuditStore,
+    model_name: str,
+    log: structlog.stdlib.BoundLogger,
+    *,
+    experiment_id: int,
+    status: str,
+    rollout_percentage: float | None,
+    allocations: tuple[AliasAllocation, ...],
+    ended_at: str,
+) -> OutcomeName:
+    change_id = f"experiment:{experiment_id}:{status}:{record.change_id}"
+    disposition = _experiment_disposition(store, model_name, record, change_id, log)
+    if disposition != "apply":
+        return disposition
+    _warn_invalid(allocations, log)
+    by_version = _versions_for(allocations, store, model_name, log)
+    for version, grouped in by_version.items():
+        percentage = sum(item.percentage for item in grouped)
+        store.set_model_version_tags(
+            model_name, version, {TAG_EXPERIMENT_ALLOCATION: format_pct(percentage)}
+        )
+    previous = _active_versions(
+        store.get_registered_model_tag(model_name, TAG_EXPERIMENT_ACTIVE_VERSIONS), log
+    )
+    for version in previous:
+        if version in by_version:
+            continue
+        try:
+            store.set_model_version_tags(model_name, version, {TAG_EXPERIMENT_ALLOCATION: "0"})
+        except RegistryReadError:
+            log.warning("audit.experiment_version_missing", version=version, model=model_name)
+    store.set_registered_model_tags(
+        model_name,
+        {
+            TAG_EXPERIMENT_ID: str(experiment_id),
+            TAG_EXPERIMENT_STATUS: status,
+            TAG_EXPERIMENT_SPLIT: split_json(allocations),
+            TAG_EXPERIMENT_ROLLOUT: format_pct(rollout_percentage)
+            if rollout_percentage is not None
+            else "",
+            TAG_EXPERIMENT_LAST_CHANGE_AT: record.timestamp,
+            TAG_EXPERIMENT_CHANGE_ID: change_id,
+            TAG_EXPERIMENT_ENDED_AT: ended_at,
+            TAG_EXPERIMENT_ACTIVE_VERSIONS: json.dumps(sorted(by_version), separators=(",", ":")),
+        },
+    )
+    return "applied"
+
+
+def _mark_experiment_completed(
+    record: AuditRecord | ExperimentRecord,
+    cohort: ExperimentCohort | None,
+    store: ModelAuditStore,
+    model_name: str,
+    log: structlog.stdlib.BoundLogger,
+    *,
+    allocations: tuple[AliasAllocation, ...] | None,
+) -> OutcomeName:
+    stored_id = store.get_registered_model_tag(model_name, TAG_EXPERIMENT_ID)
+    experiment_id = cohort.experiment_id if cohort is not None else _optional_int(stored_id)
+    if experiment_id is None:
+        return "duplicate"
+    change_id = f"experiment:{experiment_id}:completed:{record.change_id}"
+    disposition = _experiment_disposition(store, model_name, record, change_id, log)
+    if disposition != "apply":
+        return disposition
+    previous = _active_versions(
+        store.get_registered_model_tag(model_name, TAG_EXPERIMENT_ACTIVE_VERSIONS), log
+    )
+    for version in previous:
+        try:
+            store.set_model_version_tags(model_name, version, {TAG_EXPERIMENT_ALLOCATION: "0"})
+        except RegistryReadError:
+            log.warning("audit.experiment_version_missing", version=version, model=model_name)
+    tags: dict[str, str] = {
+        TAG_EXPERIMENT_ID: str(experiment_id),
+        TAG_EXPERIMENT_STATUS: "completed",
+        TAG_EXPERIMENT_ENDED_AT: record.timestamp,
+        TAG_EXPERIMENT_LAST_CHANGE_AT: record.timestamp,
+        TAG_EXPERIMENT_CHANGE_ID: change_id,
+        TAG_EXPERIMENT_ACTIVE_VERSIONS: "[]",
+    }
+    if allocations is not None:
+        tags[TAG_EXPERIMENT_SPLIT] = split_json(allocations)
+    store.set_registered_model_tags(model_name, tags)
+    return "applied"
+
+
+def _experiment_disposition(
+    store: ModelAuditStore,
+    model_name: str,
+    record: AuditRecord | ExperimentRecord,
+    change_id: str,
+    log: structlog.stdlib.BoundLogger,
+) -> Disposition:
+    stored_id = store.get_registered_model_tag(model_name, TAG_EXPERIMENT_CHANGE_ID)
+    stored_at = _stored_time(
+        store.get_registered_model_tag(model_name, TAG_EXPERIMENT_LAST_CHANGE_AT), log
+    )
+    if stored_id == change_id:
+        return "duplicate"
+    if stored_at is not None and record.changed_at < stored_at:
+        return "stale"
+    return "apply"
+
+
+def _experiment_is_open(store: ModelAuditStore, model_name: str) -> bool:
+    status = store.get_registered_model_tag(model_name, TAG_EXPERIMENT_STATUS)
+    return status in OPEN_EXPERIMENT_STATUSES
+
+
+def _versions_for(
+    allocations: tuple[AliasAllocation, ...],
+    store: ModelAuditStore,
+    model_name: str,
+    log: structlog.stdlib.BoundLogger,
+) -> dict[str, list[AliasAllocation]]:
+    by_version: dict[str, list[AliasAllocation]] = {}
+    for allocation in allocations:
+        version = store.resolve_alias(model_name, allocation.alias)
+        if version is None:
+            log.warning("audit.alias_unresolved", alias=allocation.alias, model=model_name)
+            continue
+        by_version.setdefault(version, []).append(allocation)
+    return by_version
+
+
+def _warn_invalid(
+    allocations: tuple[AliasAllocation, ...], log: structlog.stdlib.BoundLogger
+) -> None:
+    count = sum(1 for item in allocations if item.alias == INVALID_ALIAS)
+    if count:
+        log.warning("audit.invalid_flag_value", count=count)
+
+
+def _optional_int(value: str | None) -> int | None:
+    if value is None or not value.isdigit():
+        return None
+    return int(value)
 
 
 def _active_versions(raw: str | None, log: structlog.stdlib.BoundLogger) -> tuple[str, ...]:

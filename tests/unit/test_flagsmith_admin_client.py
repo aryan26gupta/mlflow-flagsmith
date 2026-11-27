@@ -11,6 +11,7 @@ from pydantic import SecretStr
 from mlflow_flagsmith.adapters.flagsmith_admin import (
     AdminCredential,
     FlagsmithAdminClient,
+    FlagsmithExperimentLookup,
     credential_from_settings,
 )
 from mlflow_flagsmith.admin_models import (
@@ -383,6 +384,34 @@ def test_experiment_calls_and_bare_feature_id() -> None:
     assert start["url"].endswith("/experiments/4/start/")
     assert complete_variant["json"] == {"rollout_decision": "variant", "rollout_variant": 5}
     assert complete_control["json"] == {"rollout_decision": "control"}
+
+
+def test_experiment_cohort_uses_the_detail_rollout() -> None:
+    detail = {
+        **EXPERIMENT,
+        "experiment_rollout": {
+            "enabled": True,
+            "rollout_percentage": 40,
+            "feature_state_value": {"type": "string", "value": "champion"},
+            "multivariate_feature_state_values": [
+                {"multivariate_feature_option": 5, "percentage_allocation": 10}
+            ],
+        },
+    }
+    completed = {**EXPERIMENT, "id": 3, "status": "completed", "ended_at": "t1"}
+    client, session = make(
+        FakeResponse(200, {"next": None, "results": [EXPERIMENT, completed]}),
+        FakeResponse(200, detail),
+    )
+    found = FlagsmithExperimentLookup(client, "k").experiments_for_feature("flag")
+    running = next(item for item in found if item.status == "running")
+    closed = next(item for item in found if item.status == "completed")
+    assert running.rollout_percentage == 40
+    assert running.control_value == "champion"
+    assert running.variants == (("social", 10.0),)
+    assert closed.rollout_percentage is None and closed.variants == ()
+    detail_gets = [call for call in session.calls if call["url"].endswith("/experiments/4/")]
+    assert len(detail_gets) == 1
 
 
 def test_results_null_and_present() -> None:

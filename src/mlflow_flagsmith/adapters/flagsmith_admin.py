@@ -23,6 +23,7 @@ from mlflow_flagsmith.admin_models import (
     EnvironmentInfo,
     EnvironmentWebhook,
     Experiment,
+    ExperimentCohort,
     ExperimentMetricRef,
     ExperimentResults,
     Feature,
@@ -370,6 +371,15 @@ class FlagsmithAdminClient:
         )
         return _parse_results(body)
 
+    def get_experiment_cohort(self, environment_key: str, experiment_id: int) -> ExperimentCohort:
+        """Read one experiment, including ``experiment_rollout`` from the detail endpoint.
+
+        The list endpoint omits the rollout. Detail is what carries the cohort weights
+        and the enrolled percentage.
+        """
+        body = self._request("GET", f"/environments/{environment_key}/experiments/{experiment_id}/")
+        return _parse_cohort(body, environment_key)
+
     # -- webhooks -----------------------------------------------------------------
 
     def list_environment_webhooks(self, environment_key: str) -> tuple[EnvironmentWebhook, ...]:
@@ -637,6 +647,59 @@ def _parse_metric(item: Any) -> Metric:
     return _parsed(build, item, "metric")
 
 
+class FlagsmithExperimentLookup:
+    """``ExperimentLookup`` over :class:`FlagsmithAdminClient` for one environment.
+
+    Active experiments are read from the detail endpoint so the cohort weights and
+    ``rollout_percentage`` are present. Completed experiments are taken from the list:
+    complete deletes the rollout, and the list already carries status and ``ended_at``.
+    A detail 404 (the experiment disappeared between the list and the get) is reported
+    as a completed cohort with no rollout, so one deleted row does not force retries.
+    """
+
+    def __init__(self, client: FlagsmithAdminClient, environment_key: str) -> None:
+        self._client = client
+        self._environment_key = environment_key
+
+    def experiments_for_feature(self, feature_name: str) -> tuple[ExperimentCohort, ...]:
+        found: list[ExperimentCohort] = []
+        for experiment in self._client.list_experiments(self._environment_key):
+            if experiment.feature_name != feature_name:
+                continue
+            if experiment.status == "completed":
+                found.append(
+                    ExperimentCohort(
+                        experiment_id=experiment.id,
+                        name=experiment.name,
+                        feature_name=experiment.feature_name,
+                        status=experiment.status,
+                        rollout_percentage=None,
+                        control_value=None,
+                        variants=(),
+                        ended_at=experiment.ended_at,
+                    )
+                )
+                continue
+            try:
+                found.append(
+                    self._client.get_experiment_cohort(self._environment_key, experiment.id)
+                )
+            except FlagsmithNotFoundError:
+                found.append(
+                    ExperimentCohort(
+                        experiment_id=experiment.id,
+                        name=experiment.name,
+                        feature_name=experiment.feature_name,
+                        status="completed",
+                        rollout_percentage=None,
+                        control_value=None,
+                        variants=(),
+                        ended_at=experiment.ended_at,
+                    )
+                )
+        return tuple(found)
+
+
 def _parse_experiment(item: Any, environment_key: str) -> Experiment:
     def build(d: Mapping[str, Any]) -> Experiment:
         feature = d["feature"]
@@ -664,6 +727,84 @@ def _parse_experiment(item: Any, environment_key: str) -> Experiment:
         )
 
     return _parsed(build, item, "experiment")
+
+
+def _parse_cohort(item: Any, environment_key: str) -> ExperimentCohort:
+    """Parse an experiment detail body, including ``experiment_rollout`` when present."""
+
+    def build(d: Mapping[str, Any]) -> ExperimentCohort:
+        experiment = _parse_experiment(d, environment_key)
+        rollout = d.get("experiment_rollout")
+        if not isinstance(rollout, dict):
+            return ExperimentCohort(
+                experiment_id=experiment.id,
+                name=experiment.name,
+                feature_name=experiment.feature_name,
+                status=experiment.status,
+                rollout_percentage=None,
+                control_value=None,
+                variants=(),
+                ended_at=experiment.ended_at,
+            )
+        values = _option_values(_feature_mapping(d.get("feature")))
+        variants: list[tuple[str | None, float]] = []
+        for entry in rollout.get("multivariate_feature_state_values") or []:
+            if not isinstance(entry, dict):
+                continue
+            option_id = entry.get("multivariate_feature_option")
+            percentage = entry.get("percentage_allocation")
+            if isinstance(percentage, bool) or not isinstance(percentage, (int, float)):
+                continue
+            key = option_id if isinstance(option_id, int) else None
+            variants.append((values.get(key) if key is not None else None, float(percentage)))
+        percentage = rollout.get("rollout_percentage")
+        return ExperimentCohort(
+            experiment_id=experiment.id,
+            name=experiment.name,
+            feature_name=experiment.feature_name,
+            status=experiment.status,
+            rollout_percentage=float(percentage)
+            if isinstance(percentage, (int, float)) and not isinstance(percentage, bool)
+            else None,
+            control_value=_rollout_control(rollout.get("feature_state_value")),
+            variants=tuple(variants),
+            ended_at=experiment.ended_at,
+        )
+
+    return _parsed(build, item, "experiment")
+
+
+def _feature_mapping(feature: Any) -> Mapping[str, Any]:
+    return feature if isinstance(feature, dict) else {}
+
+
+def _option_values(feature: Mapping[str, Any]) -> dict[int, str | None]:
+    values: dict[int, str | None] = {}
+    for option in feature.get("multivariate_options") or []:
+        if not isinstance(option, dict) or not isinstance(option.get("id"), int):
+            continue
+        values[int(option["id"])] = _option_text(option)
+    return values
+
+
+def _option_text(option: Mapping[str, Any]) -> str | None:
+    kind = option.get("type")
+    if kind in {"bool", "boolean"}:
+        return "true" if option.get("boolean_value") else "false"
+    if kind in {"int", "integer"}:
+        value = option.get("integer_value")
+        return None if value is None else str(value)
+    value = option.get("string_value")
+    return None if value is None else str(value)
+
+
+def _rollout_control(value: Any) -> str | None:
+    if isinstance(value, dict):
+        inner = value.get("value")
+        return None if inner is None else str(inner)
+    if value is None:
+        return None
+    return str(value)
 
 
 def _parse_results(body: Any) -> ExperimentResults | None:
