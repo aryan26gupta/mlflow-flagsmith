@@ -36,8 +36,8 @@ demo = ["mlflow>=3.0", "transformers", "torch", "datasets", "httpx"]
 [project.scripts]
 mlflow-flagsmith = "mlflow_flagsmith.cli:main"
 
-# TODO(Phase 4): add the `mlflow.run_context_provider` entry point once the
-# provider class exists.
+[project.entry-points."mlflow.run_context_provider"]
+flagsmith = "mlflow_flagsmith.context:FlagsmithRunContextProvider"
 
 [dependency-groups]
 dev = [
