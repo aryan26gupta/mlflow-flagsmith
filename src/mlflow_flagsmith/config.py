@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
-from typing import Annotated
+from typing import Annotated, Literal
+from urllib.parse import urlparse
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+from mlflow_flagsmith.errors import ConfigurationError
 
 
 class RouterSettings(BaseSettings):
@@ -78,3 +81,110 @@ class RouterSettings(BaseSettings):
                 f"default_alias {self.default_alias!r} must be included in aliases {self.aliases}"
             )
         return self
+
+
+class AdminSettings(BaseSettings):
+    """Settings for the admin-side commands (``sync``, ``experiment``, ``warehouse``, ``doctor``).
+
+    Read from ``MLFLOW_FLAGSMITH_*`` environment variables; the CLI passes its flags as
+    init kwargs, which take precedence over the environment.
+
+    ``environment_key`` is the Flagsmith *client-side* environment API key, the one that
+    appears in Admin API URLs (``/environments/<key>/...``). It is not the server-side SDK
+    key (``flagsmith_environment_key``, ``ser.…``) that ``RouterSettings`` uses to evaluate
+    flags; the two are different secrets with different powers.
+
+    ``admin_api_key`` is an organisation master API key (``Authorization: Api-Key``).
+    ``admin_user_token`` is an optional user token (``Authorization: Token``) used instead
+    when a command is run with ``--auth token``. Both are ``SecretStr``.
+
+    ``model_name``, ``flag_key`` and ``project_id`` are only needed by commands that touch
+    a feature; use ``require`` to fail with a clear message when one is missing.
+    ``aliases`` optionally restricts which registry aliases are synced; when unset, every
+    alias of the registered model is synced.
+    """
+
+    model_config = SettingsConfigDict(
+        env_prefix="MLFLOW_FLAGSMITH_",
+        extra="ignore",
+        frozen=True,
+    )
+
+    admin_api_url: str
+    admin_api_key: SecretStr
+    admin_user_token: SecretStr | None = None
+    environment_key: str = Field(min_length=1)
+    project_id: int | None = Field(default=None, ge=1)
+    admin_timeout_seconds: float = Field(default=10, gt=0)
+    model_name: str | None = Field(default=None, min_length=1)
+    flag_key: str | None = Field(default=None, min_length=1)
+    default_alias: str = Field(default="champion", min_length=1)
+    aliases: Annotated[list[str] | None, NoDecode] = None
+    mlflow_tracking_uri: str | None = None
+    events_api_url: str | None = None
+
+    @field_validator("admin_api_url")
+    @classmethod
+    def _valid_url(cls, value: str) -> str:
+        parsed = urlparse(value.strip())
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("admin_api_url must be an http(s) URL such as http://host/api/v1/")
+        return value.strip().rstrip("/")
+
+    @field_validator("admin_api_key", "admin_user_token")
+    @classmethod
+    def _secret_not_blank(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None and not value.get_secret_value().strip():
+            raise ValueError("credentials must not be blank")
+        return value
+
+    @field_validator("environment_key")
+    @classmethod
+    def _env_key_clean(cls, value: str) -> str:
+        if not value.strip() or "/" in value or value != value.strip():
+            raise ValueError("environment_key must be a bare Flagsmith environment API key")
+        return value
+
+    @field_validator("aliases", mode="before")
+    @classmethod
+    def _parse_aliases(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        text = value.strip()
+        if text.startswith("["):
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError as err:
+                raise ValueError(f"aliases is not valid JSON: {err}") from err
+        return [part.strip() for part in text.split(",") if part.strip()] or None
+
+    @model_validator(mode="after")
+    def _validate_aliases(self) -> AdminSettings:
+        if self.aliases is None:
+            return self
+        if any(not alias.strip() for alias in self.aliases):
+            raise ValueError("aliases must not contain blank entries")
+        if len(set(self.aliases)) != len(self.aliases):
+            raise ValueError(f"aliases must be unique, got {self.aliases}")
+        if self.default_alias not in self.aliases:
+            raise ValueError(
+                f"default_alias {self.default_alias!r} must be included in aliases {self.aliases}"
+            )
+        return self
+
+    def require(self, *names: Literal["model_name", "flag_key", "project_id"]) -> None:
+        """Raise ``ConfigurationError`` naming every listed setting that is unset."""
+        missing = [name for name in names if getattr(self, name) is None]
+        if missing:
+            joined = ", ".join(f"MLFLOW_FLAGSMITH_{name.upper()}" for name in missing)
+            raise ConfigurationError(f"missing required setting(s): {joined}")
+
+    def model_and_flag(self) -> tuple[str, str]:
+        """Return ``(model_name, flag_key)``, raising ``ConfigurationError`` if either is unset."""
+        self.require("model_name", "flag_key")
+        return str(self.model_name), str(self.flag_key)
+
+    def project(self) -> int:
+        """Return ``project_id``, raising ``ConfigurationError`` if unset."""
+        self.require("project_id")
+        return int(self.project_id or 0)

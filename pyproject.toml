@@ -24,6 +24,7 @@ dependencies = [
     "mlflow-skinny>=3.0",
     "flagsmith>=6.3.0",
     "pydantic>=2",
+    "requests>=2.31",
     "pydantic-settings>=2",
     "structlog",
 ]
@@ -46,6 +47,7 @@ dev = [
     "pytest-timeout",
     "ruff",
     "mypy",
+    "types-requests",
     "pre-commit",
 ]
 

@@ -6,6 +6,19 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from mlflow_flagsmith.admin_models import (
+    EnvironmentInfo,
+    Experiment,
+    ExperimentResults,
+    Feature,
+    FeatureEnvState,
+    Metric,
+    MvOption,
+    NewExperiment,
+    ServerInfo,
+    WarehouseConnection,
+)
+
 TraitValue = str | int | float | bool | None
 
 ConversionValue = str | int | float | bool
@@ -91,4 +104,149 @@ class ModelRegistry(Protocol):
 
     def load(self, model_name: str, version: str) -> Predictor:
         """Load a model version."""
+        ...
+
+
+class RegistryAliasReader(Protocol):
+    """Reads the aliases of a registered model."""
+
+    def read_aliases(self, model_name: str) -> Mapping[str, str]:
+        """Return ``{alias: version}`` for every alias of ``model_name``."""
+        ...
+
+
+class FlagsmithAdminPort(Protocol):
+    """The slice of the Flagsmith Admin API that Phase 3 commands use.
+
+    Every method raises ``FlagsmithAdminError`` (or a subclass) on failure.
+    ``environment_key`` is the client-side environment key used in admin URLs.
+    """
+
+    def close(self) -> None:
+        """Release any underlying connection resources."""
+        ...
+
+    def get_server_info(self) -> ServerInfo:
+        """Return the server's version and capabilities from ``<host>/version/``.
+
+        Raises ``FlagsmithAdminError`` if the endpoint is unreachable or not understood.
+        """
+        ...
+
+    def get_environment(self, environment_key: str) -> EnvironmentInfo:
+        """Return the environment; raises ``FlagsmithNotFoundError`` if unknown."""
+        ...
+
+    def list_environments(self, project_id: int) -> tuple[EnvironmentInfo, ...]:
+        """Return every environment of a project."""
+        ...
+
+    def find_feature(self, project_id: int, name: str) -> Feature | None:
+        """Return the feature named exactly ``name``, or ``None``."""
+        ...
+
+    def get_environment_state(
+        self, environment_key: str, feature_id: int
+    ) -> FeatureEnvState | None:
+        """Return the environment-default feature state, or ``None``."""
+        ...
+
+    def create_feature(self, project_id: int, name: str, initial_value: str) -> Feature:
+        """Create a MULTIVARIATE feature whose control value is ``initial_value``."""
+        ...
+
+    def create_option(self, project_id: int, feature_id: int, key: str, value: str) -> MvOption:
+        """Create a multivariate option with a 0% default allocation."""
+        ...
+
+    def update_option(
+        self, project_id: int, feature_id: int, option: MvOption, key: str, value: str
+    ) -> MvOption:
+        """Set the key and string value of an existing option."""
+        ...
+
+    def delete_option(self, project_id: int, feature_id: int, option_id: int) -> None:
+        """Delete an option (and its allocations in every environment)."""
+        ...
+
+    def update_environment_state(
+        self,
+        environment_key: str,
+        state: FeatureEnvState,
+        *,
+        enabled: bool,
+        percentages: Mapping[int, float],
+    ) -> FeatureEnvState:
+        """Write ``enabled`` and ``{option_id: percent}`` allocations for the environment."""
+        ...
+
+    def list_warehouses(self, environment_key: str) -> tuple[WarehouseConnection, ...]:
+        """Return the environment's warehouse connections."""
+        ...
+
+    def create_warehouse(
+        self,
+        environment_key: str,
+        warehouse_type: str,
+        config: Mapping[str, Any],
+        name: str,
+    ) -> WarehouseConnection:
+        """Create a warehouse connection."""
+        ...
+
+    def update_warehouse(
+        self,
+        environment_key: str,
+        connection_id: int,
+        warehouse_type: str,
+        config: Mapping[str, Any],
+    ) -> WarehouseConnection:
+        """Change a connection's type and config (the server re-verifies it)."""
+        ...
+
+    def test_warehouse(self, environment_key: str, connection_id: int) -> WarehouseConnection:
+        """Ask the server to verify the connection and return its new status."""
+        ...
+
+    def list_metrics(self, environment_key: str) -> tuple[Metric, ...]:
+        """Return every experiment metric of the environment."""
+        ...
+
+    def create_metric(
+        self,
+        environment_key: str,
+        name: str,
+        event: str,
+        aggregation: str,
+        direction: str,
+    ) -> Metric:
+        """Create a metric over warehouse event ``event``."""
+        ...
+
+    def list_experiments(self, environment_key: str) -> tuple[Experiment, ...]:
+        """Return every experiment of the environment (all statuses)."""
+        ...
+
+    def create_experiment(self, environment_key: str, spec: NewExperiment) -> Experiment:
+        """Create an experiment in status ``created``."""
+        ...
+
+    def start_experiment(self, environment_key: str, experiment_id: int) -> Experiment:
+        """Move ``created``/``paused`` to ``running``."""
+        ...
+
+    def complete_experiment(
+        self,
+        environment_key: str,
+        experiment_id: int,
+        decision: str,
+        variant_option_id: int | None,
+    ) -> Experiment:
+        """Complete the experiment with a rollout decision (control, variant, disable)."""
+        ...
+
+    def get_experiment_results(
+        self, environment_key: str, experiment_id: int
+    ) -> ExperimentResults | None:
+        """Return cached results, or ``None`` when the server has not computed any."""
         ...
