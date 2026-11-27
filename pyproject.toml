@@ -49,6 +49,9 @@ dev = [
     "mypy",
     "types-requests",
     "pre-commit",
+    "fastapi",
+    "httpx",
+    "uvicorn",
 ]
 
 [tool.hatch.version]

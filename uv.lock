@@ -3334,6 +3334,9 @@ serve = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "fastapi", version = "0.162.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "fastapi", version = "0.165.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "httpx" },
     { name = "mlflow" },
     { name = "mypy" },
     { name = "pre-commit", version = "4.6.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
@@ -3343,6 +3346,7 @@ dev = [
     { name = "pytest-timeout" },
     { name = "ruff" },
     { name = "types-requests" },
+    { name = "uvicorn" },
 ]
 
 [package.metadata]
@@ -3366,6 +3370,8 @@ provides-extras = ["demo", "serve"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "fastapi" },
+    { name = "httpx" },
     { name = "mlflow", specifier = ">=3.0" },
     { name = "mypy" },
     { name = "pre-commit" },
@@ -3374,6 +3380,7 @@ dev = [
     { name = "pytest-timeout" },
     { name = "ruff" },
     { name = "types-requests" },
+    { name = "uvicorn" },
 ]
 
 [[package]]
