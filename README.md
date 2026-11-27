@@ -4,7 +4,7 @@ An MLflow plugin that routes inference requests between MLflow Model Registry al
 (e.g. `@champion`, `@challenger`) using Flagsmith multivariate flags with sticky
 per-identity bucketing, and records exposures and outcomes for experimentation.
 
-**Status:** pre-alpha. Routing, exposures, conversion tracking and the runtime lifecycle are implemented.
+**Status:** pre-alpha. Routing, exposures, conversion tracking, the runtime lifecycle, and a Flagsmith webhook audit trail are implemented.
 
 ## Routing semantics
 
@@ -155,6 +155,61 @@ Admin settings (prefix `MLFLOW_FLAGSMITH_`): `ADMIN_API_URL`, `ADMIN_API_KEY`, `
 `PROJECT_ID`, `ADMIN_TIMEOUT_SECONDS` (default `10`), plus `MODEL_NAME`, `FLAG_KEY`, `DEFAULT_ALIAS`, `ALIASES`,
 `MLFLOW_TRACKING_URI` and `EVENTS_API_URL` as above. Every setting can also be given as a flag except credentials.
 Endpoint details: [docs/flagsmith-admin-api.md](docs/flagsmith-admin-api.md).
+
+## Audit trail
+
+Flagsmith POSTs to an environment webhook when the routing flag changes. `mlflow-flagsmith` verifies the signature, ignores other flags, and writes the environment-default split onto the MLflow registered model. Wire format, retries, and why experiment segment overrides are not the recorded split: [docs/flagsmith-webhooks.md](docs/flagsmith-webhooks.md).
+
+```sh
+export MLFLOW_FLAGSMITH_WEBHOOK_SECRET="$(openssl rand -hex 32)"
+mlflow-flagsmith webhook register \
+  --url https://models.example.com/webhooks/flagsmith \
+  --apply
+```
+
+The secret is read from `MLFLOW_FLAGSMITH_WEBHOOK_SECRET` only (never a flag). The command is a dry run until `--apply`. `--allow-unsigned` registers a webhook with no secret; the receiver then accepts unsigned bodies only when `MLFLOW_FLAGSMITH_ALLOW_UNSIGNED=true`, and it logs a warning. A configured secret always wins: a missing or wrong `X-Flagsmith-Signature` is HTTP 401 even if unsigned deliveries are allowed. The signature is HMAC-SHA256 (hex) of the raw body.
+
+Phase 5's serving app mounts the router from `mlflow_flagsmith.webhook.create_webhook_router`. The route is `POST /webhooks/flagsmith` (`MLFLOW_FLAGSMITH_WEBHOOK_PATH`). Accepted, ignored, and stale deliveries return 200 so Flagsmith does not retry. A malformed body is 400, a body over `MLFLOW_FLAGSMITH_MAX_BODY_BYTES` (default 1 MiB) is 413, and an MLflow failure is 500 so Flagsmith retries.
+
+`MLFLOW_FLAGSMITH_ENVIRONMENT` optionally filters on the environment **name or numeric id** from the payload. The payload does not include the client API key.
+
+### Tags
+
+All tags use the prefix `flagsmith.`.
+
+On each **model version** the alias currently points at:
+
+| Tag | Value |
+| --- | --- |
+| `flagsmith.flag_key` | Feature name. |
+| `flagsmith.environment` | Environment name, or its id when the name is absent. |
+| `flagsmith.alias` | Comma-separated aliases that point at this version. |
+| `flagsmith.allocation_pct` | Sum of those aliases' percentages. Control is `100` minus the variant total. |
+| `flagsmith.enabled` | `true` or `false`. |
+| `flagsmith.last_change_at` | Event time, UTC, `YYYY-MM-DDTHH:MM:SS.ffffffZ`. |
+| `flagsmith.change_id` | `EVENT:environment:feature:timestamp`, so a retry is the same id. |
+| `flagsmith.changed_by` | Short hash of the operator identity (see below). |
+| `flagsmith.source` | `FLAG_UPDATED` or `FLAG_DELETED`. |
+
+On the **registered model**, the same change tags plus `flagsmith.split` (JSON object of alias to percentage, keys sorted) and `flagsmith.active_versions` (JSON list of version strings that currently hold an alias).
+
+**Ordering.** Flagsmith retries and can deliver out of order. The registered model's `flagsmith.last_change_at` is the high-water mark. An older timestamp is skipped (`stale`) and does not overwrite tags. The same `change_id` is a duplicate and is also skipped. Re-applying the same delivery is therefore harmless. Equal timestamps with different ids are applied in the order they arrive; Flagsmith's timestamps are microsecond history dates.
+
+**Versions that lose an alias.** A version that held an alias on the previous applied change, and that no alias in the new event resolves to, is not left advertising a stale percentage (that would claim it still receives traffic) and is not stripped (that would drop the fact that it used to). It is marked `flagsmith.allocation_pct=0` and `flagsmith.alias_removed_at` set to the change time. The other `flagsmith.*` tags stay, so the version still says which flag last moved the alias off it. A version that merely goes to 0% but still has the alias is updated in place and is not marked removed. A version that no longer exists in the registry is skipped so one deleted version cannot wedge retries.
+
+**Actor.** `changed_by` is an operator email or API-key name. The default stores `identity_hash` (first 12 hex characters of SHA-256) in `flagsmith.changed_by`. Set `MLFLOW_FLAGSMITH_AUDIT_RECORD_ACTOR_RAW=true` to store the raw value. The raw value is never written to logs; log lines carry the hash either way.
+
+A deleted flag (`FLAG_DELETED`) records every previous alias at 0% and `enabled=false`. Identity overrides and segment overrides (including an experiment's cohort weights) are ignored. `AUDIT_LOG_CREATED` and `NEW_VERSION_PUBLISHED` are ignored; the per-state `FLAG_UPDATED` that accompanies a version publish is applied.
+
+## Run context provider
+
+The package registers `FlagsmithRunContextProvider` on MLflow's `mlflow.run_context_provider` entry point. MLflow calls it when a run starts.
+
+`in_context()` is true only when `MLFLOW_FLAGSMITH_FLAG_KEY` and `MLFLOW_FLAGSMITH_MODEL_NAME` are set and valid. Otherwise the provider stays out of the way, including when those settings are malformed.
+
+`tags()` adds `flagsmith.flag_key`, `flagsmith.model_name`, `flagsmith.default_alias`, `flagsmith.aliases` (when `ALIASES` is set), and `flagsmith.environment_name` when `MLFLOW_FLAGSMITH_ENVIRONMENT_NAME` is set or `ENVIRONMENT` is a non-numeric name. Secrets (environment keys, admin tokens, the webhook secret) are never tags.
+
+Set `MLFLOW_FLAGSMITH_CONTEXT_FETCH_SPLIT=true` to also read the live environment-default split through the admin API and add `flagsmith.split` and `flagsmith.enabled`. That call uses `MLFLOW_FLAGSMITH_CONTEXT_FETCH_TIMEOUT_SECONDS` (default `0.5`, maximum `2`) as the per-request timeout and needs `ADMIN_API_URL`, `ADMIN_API_KEY`, `ENVIRONMENT_KEY`, and `PROJECT_ID`. Any failure, including a timeout, is logged at debug and the static tags are still returned. The provider does not raise and does not call Flagsmith unless the fetch is enabled, so a normal run start does not wait on the network.
 
 ## Development
 
