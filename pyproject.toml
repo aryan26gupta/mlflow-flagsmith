@@ -49,6 +49,10 @@ dev = [
     "mypy",
     "types-requests",
     "pre-commit",
+    "fastapi",
+    "httpx",
+    "prometheus-client",
+    "uvicorn",
 ]
 
 [tool.hatch.version]
