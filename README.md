@@ -158,7 +158,7 @@ Endpoint details: [docs/flagsmith-admin-api.md](docs/flagsmith-admin-api.md).
 
 ## Audit trail
 
-Flagsmith POSTs to an environment webhook when the routing flag changes. `mlflow-flagsmith` verifies the signature, ignores other flags, and writes the environment-default split onto the MLflow registered model. Wire format, retries, and why experiment segment overrides are not the recorded split: [docs/flagsmith-webhooks.md](docs/flagsmith-webhooks.md).
+Flagsmith POSTs to an environment webhook when the routing flag changes. `mlflow-flagsmith` verifies the signature, ignores other flags, and writes two splits onto the MLflow registered model: the environment default (what identities outside an experiment receive) and, when an experiment is active, the cohort split read from the Admin API. Wire format, retries, and why the cohort is not in the webhook body: [docs/flagsmith-webhooks.md](docs/flagsmith-webhooks.md).
 
 ```sh
 export MLFLOW_FLAGSMITH_WEBHOOK_SECRET="$(openssl rand -hex 32)"
@@ -190,16 +190,36 @@ On each **model version** the alias currently points at:
 | `flagsmith.change_id` | `EVENT:environment:feature:timestamp`, so a retry is the same id. |
 | `flagsmith.changed_by` | Short hash of the operator identity (see below). |
 | `flagsmith.source` | `FLAG_UPDATED` or `FLAG_DELETED`. |
+| `flagsmith.experiment.allocation_pct` | This version's share of the enrolled cohort. `0` after the experiment ends. |
 
 On the **registered model**, the same change tags plus `flagsmith.split` (JSON object of alias to percentage, keys sorted) and `flagsmith.active_versions` (JSON list of version strings that currently hold an alias).
 
-**Ordering.** Flagsmith retries and can deliver out of order. The registered model's `flagsmith.last_change_at` is the high-water mark. An older timestamp is skipped (`stale`) and does not overwrite tags. The same `change_id` is a duplicate and is also skipped. Re-applying the same delivery is therefore harmless. Equal timestamps with different ids are applied in the order they arrive; Flagsmith's timestamps are microsecond history dates.
+While an experiment is active the model also carries:
+
+| Tag | Value |
+| --- | --- |
+| `flagsmith.experiment.id` | Flagsmith experiment id. |
+| `flagsmith.experiment.status` | `created`, `running`, `paused`, or `completed`. |
+| `flagsmith.experiment.split` | JSON cohort split. Control is the remainder inside the cohort. |
+| `flagsmith.experiment.rollout_pct` | Share of identities enrolled in the cohort. |
+| `flagsmith.experiment.last_change_at` | High-water mark for the experiment tags, separate from `flagsmith.last_change_at`. |
+| `flagsmith.experiment.change_id` | `experiment:{id}:{status}:{flag change id}`. |
+| `flagsmith.experiment.ended_at` | Empty while the experiment is open. The flag-change time once it is completed. |
+| `flagsmith.experiment.active_versions` | JSON list of versions that currently hold a non-zero cohort share. |
+
+**Ordering.** Flagsmith retries and can deliver out of order. The registered model's `flagsmith.last_change_at` is the high-water mark for the environment-default tags, and `flagsmith.experiment.last_change_at` is a separate high-water mark for the cohort tags, so a default rewrite cannot drop a newer cohort (or the reverse). An older timestamp is skipped (`stale`) and does not overwrite tags. The same `change_id` is a duplicate and is also skipped. Re-applying the same delivery is therefore harmless. The change id ends with a fingerprint of the split, because Flagsmith can stamp two different states with one history timestamp. Equal timestamps with different ids are applied in the order they arrive.
 
 **Versions that lose an alias.** A version that held an alias on the previous applied change, and that no alias in the new event resolves to, is not left advertising a stale percentage (that would claim it still receives traffic) and is not stripped (that would drop the fact that it used to). It is marked `flagsmith.allocation_pct=0` and `flagsmith.alias_removed_at` set to the change time. The other `flagsmith.*` tags stay, so the version still says which flag last moved the alias off it. A version that merely goes to 0% but still has the alias is updated in place and is not marked removed. A version that no longer exists in the registry is skipped so one deleted version cannot wedge retries.
 
 **Actor.** `changed_by` is an operator email or API-key name. The default stores `identity_hash` (first 12 hex characters of SHA-256) in `flagsmith.changed_by`. Set `MLFLOW_FLAGSMITH_AUDIT_RECORD_ACTOR_RAW=true` to store the raw value. The raw value is never written to logs; log lines carry the hash either way.
 
-A deleted flag (`FLAG_DELETED`) records every previous alias at 0% and `enabled=false`. Identity overrides and segment overrides (including an experiment's cohort weights) are ignored. `AUDIT_LOG_CREATED` and `NEW_VERSION_PUBLISHED` are ignored; the per-state `FLAG_UPDATED` that accompanies a version publish is applied.
+A deleted flag (`FLAG_DELETED`) records every previous alias at 0% and `enabled=false`. Identity overrides and segment overrides that are not an experiment rollout (`experiment-{id}-rollout`) are ignored. On Flagsmith 2.295.2 the environment webhook does not include that rollout segment: experiment create emits a `FLAG_UPDATED` whose environment default is 100% control, and the handler then reads the active experiment from the Admin API (`GET /experiments/{id}/`, field `experiment_rollout`). The handler has to be constructed with an `ExperimentLookup` (the HTTP router does not build one). A lookup failure is HTTP 500 so Flagsmith retries; the default tags are not written until the lookup succeeds. When the experiment is completed, the next environment-default `FLAG_UPDATED` sets `flagsmith.experiment.status=completed` and `flagsmith.experiment.ended_at`, zeroes `flagsmith.experiment.allocation_pct` on the versions that were in the cohort, and leaves `flagsmith.experiment.split` as the last cohort split. `flagsmith.split` is updated to the decision the server wrote onto the environment default.
+
+Option and control values are parsed with the same `parse_flag_value` the router uses, so `{"alias": "social"}` is recorded as `social`. A value that does not parse is recorded as the alias `invalid` and a warning is logged; the raw JSON is not stored and not logged.
+
+`AUDIT_LOG_CREATED` and `NEW_VERSION_PUBLISHED` are ignored; the per-state `FLAG_UPDATED` that accompanies a version publish is applied.
+
+Real delivery from the Flagsmith container to the host is blocked by Flagsmith's SSRF check (`host.docker.internal` resolves to a private address). Phase 6's compose file needs `SSRF_ALLOWED_HOSTS` (or a public URL) before a webhook can be registered at the host. See [docs/flagsmith-webhooks.md](docs/flagsmith-webhooks.md).
 
 ## Run context provider
 
