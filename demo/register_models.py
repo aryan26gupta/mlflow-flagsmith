@@ -348,14 +348,26 @@ class SentimentModel(mlflow.pyfunc.PythonModel):
 
 
 def alias_source_tag(client: Any, model_name: str, alias: str) -> str | None:
-    """Return the ``source_model`` tag for ``alias``, or ``None`` if it is unset."""
+    """Return the ``source_model`` tag for ``alias``, or ``None`` when it is unset.
+
+    A missing alias is ``None``. The file store reports that as
+    ``RESOURCE_DOES_NOT_EXIST``. The tracking server reports it as
+    ``INVALID_PARAMETER_VALUE`` with "not found" in the message.
+    """
     try:
         version = client.get_model_version_by_alias(model_name, alias)
     except MlflowException as err:
-        if getattr(err, "error_code", None) in _ABSENT:
+        if _alias_is_absent(err):
             return None
         raise
     return _tag_value(version, SOURCE_TAG)
+
+
+def _alias_is_absent(err: MlflowException) -> bool:
+    code = getattr(err, "error_code", None)
+    if code in _ABSENT:
+        return True
+    return code == "INVALID_PARAMETER_VALUE" and "not found" in str(err).lower()
 
 
 def _tag_value(version: Any, key: str) -> str | None:

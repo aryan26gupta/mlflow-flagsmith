@@ -21,7 +21,11 @@ from demo.register_models import (
     tiny_sentiment,
 )
 from mlflow.exceptions import MlflowException
-from mlflow.protos.databricks_pb2 import INTERNAL_ERROR, RESOURCE_DOES_NOT_EXIST
+from mlflow.protos.databricks_pb2 import (
+    INTERNAL_ERROR,
+    INVALID_PARAMETER_VALUE,
+    RESOURCE_DOES_NOT_EXIST,
+)
 
 CHAMPION = ALIASES["champion"]
 SOCIAL = ALIASES["social"]
@@ -216,6 +220,18 @@ def test_register_aliases_skips_a_matching_source_tag() -> None:
     assert client.tags[0][2:] == (SOURCE_TAG, f"tiny:{ALIASES['challenger']}")
     assert alias_source_tag(client, "sentiment-classifier", "champion") == f"tiny:{CHAMPION}"
     assert alias_source_tag(client, "sentiment-classifier", "challenger") is None
+
+
+def test_alias_source_tag_treats_server_missing_alias_as_absent() -> None:
+    class _Server:
+        def get_model_version_by_alias(self, model_name: str, alias: str) -> None:
+            del model_name, alias
+            raise MlflowException(
+                "Registered model alias challenger not found.",
+                INVALID_PARAMETER_VALUE,
+            )
+
+    assert alias_source_tag(_Server(), "sentiment-classifier", "challenger") is None
 
 
 def test_alias_source_tag_reraises_unexpected_registry_errors() -> None:
