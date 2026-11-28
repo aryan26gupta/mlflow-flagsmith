@@ -7,7 +7,7 @@ Local Flagsmith, MLflow, and the `mlflow-flagsmith` router, using the
 
 - Docker, with Compose v2.
 - `uv` on the host (the Makefile runs the bootstrap, model registration, and simulator through it).
-- About 2 GB of free disk and 1.5 GB of RAM to register and serve the real Hugging Face models (`make demo`).
+- Disk for the real-model router image. The built image is 20.6 GB (`docker images` reports `mlflow-flagsmith-demo-router` at 20.6GB; `docker image inspect` size is 20555747409 bytes). Docker's build cache for that image was about 14 GB. The Docker VM used here has 8 GB of RAM. A cold `uv sync` of the demo extra pulls CUDA torch wheels, which is why the image is that large. The tiny path does not.
 - Laptop path: `make demo-models TINY=1` and `INSTALL_DEMO=0 make demo-up-router`. The tiny models are keyword classifiers. They do not download weights, and the router image does not install torch.
 
 Port 8000 must be free. Another Flagsmith stack on that port has to be stopped first (`docker compose -p <project> stop`, not `down -v`).
@@ -24,7 +24,18 @@ make demo
 
 That runs `demo-up`, `demo-bootstrap`, `demo-models`, `demo-up-router`, then a short offline `demo-simulate`.
 
-The sequence that was run through to a finished simulate is the tiny one below. `make demo` was also started: it registered the real model versions (weights load on first serve, not at log time), then the torch image export was interrupted before the router restarted. The real-model simulate was not observed.
+A cold image export of the torch router took 413 seconds (358 seconds of that was exporting layers). The first start then spent about 5.5 minutes downloading Hugging Face weights before `/healthz` returned 200, and an earlier healthcheck window marked the container unhealthy first. The router healthcheck `start_period` is 12 minutes so a later `make demo-up-router` waits that out. A successful probe during the window still counts, so the light image does not sit for 12 minutes.
+
+With the image and the Hugging Face cache already warm, `make demo` then finished in 51 seconds (01:22:05 to 01:22:56 IST). The router process started 30 seconds in and logged `runtime_started` 12 seconds later. The simulate at the end of that run, with `challenger` left at 40% and the social segment still on, was:
+
+```text
+alias        requests accuracy   p50_ms   p95_ms   errors
+challenger          9    1.000    884.2   1930.5        0
+champion           19    1.000    130.2    413.7        0
+social             12    1.000    265.9   1016.7        0
+```
+
+Those are the real models (registered versions 8, 9, and 10). Accuracy on the bundled offline samples is still 1.000 for every alias. The latency gap is the part the tiny models do not show: `challenger` (RoBERTa large) is several times slower than `champion` (DistilBERT). Bootstrap did not reset the 40% weight before this simulate. On a fresh volume the same command serves review traffic on `champion` only, as in moment 2.
 
 The same steps by hand:
 
@@ -48,6 +59,16 @@ make demo-simulate
 ```
 
 `make demo-up` fills blank infra secrets in `demo/.env`. `make demo-bootstrap` creates the Flagsmith project and writes the API keys into that file. Do not commit `demo/.env`.
+
+## What bootstrap changes on a re-run
+
+The first bootstrap creates the admin user, organisation, project, environment, server-side key, webhook, warehouse, segment, and both flags. `sentiment_model` is created enabled, with `challenger` and `social` at 0% so `champion` gets the whole default split. The `social_users` override is created enabled and serves `social` at 100%. `confidence_threshold` is created enabled at `0.5`.
+
+A later `make demo-bootstrap` reuses those named resources. It does not create a second organisation, project, feature, or webhook. Checked after `sync --weights challenger=40 --apply` and a PUT that disabled `sentiment_model`: the second bootstrap printed `reused` for every step, left the flag disabled, left the allocations at challenger 40% and social 0%, and left the segment override enabled at social 100%. Organisation, project, feature, and webhook counts stayed at 1, 1, 2, and 1.
+
+It does not treat the kill switch or a `sync` split as drift. It also does not turn a disabled segment override back on, and it does not force that override back to 100% if you changed it.
+
+It does restore `confidence_threshold`. Setting that value to `0.9` and running `make demo-bootstrap` printed `updated flag confidence_threshold: remote config 0.5`, and the value was `0.5` again. The routing flag's enabled bit and percentages were unchanged by that restore. The router still does not read `confidence_threshold` (moment 4).
 
 The router caches Flagsmith locally and refreshes every 5 seconds. After each flag change below, wait for that refresh before simulating:
 
@@ -77,7 +98,7 @@ set +a
 
 ## 1. A/B test: champion vs challenger
 
-Bootstrap leaves `challenger` and `social` at 0% on the environment default, so the control value `champion` gets the remainder. Review traffic stays on `champion`. Social traffic is a separate segment (moment 2).
+The first bootstrap leaves `challenger` and `social` at 0% on the environment default, so the control value `champion` gets the remainder. A re-run leaves whatever `sync` wrote. Review traffic stays on `champion`. Social traffic is a separate segment (moment 2).
 
 Flagsmith UI: Features → `sentiment_model`. The control value is `champion`. Set the `challenger` variation to 50. `social` stays 0. The control bucket is the remainder (50).
 
