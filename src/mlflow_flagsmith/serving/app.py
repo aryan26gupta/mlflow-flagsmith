@@ -108,7 +108,7 @@ def create_app(
     factory is called from the lifespan, so construction (and the Flagsmith client)
     happens at startup and ``close`` can release it if ``start`` fails.
 
-    ``extra_routers`` are included as-is. Phase 4 mounts its webhook router here.
+    ``extra_routers`` are included as-is. ``serve`` mounts the audit webhook router here.
 
     ``registry`` defaults to a fresh ``CollectorRegistry``, not the process-global
     one, so two apps (and two tests) do not share samples.

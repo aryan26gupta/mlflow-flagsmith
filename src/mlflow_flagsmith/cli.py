@@ -14,8 +14,10 @@ import argparse
 import json
 import logging
 import math
+import os
 import sys
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from typing import Any, NoReturn, TextIO
 
@@ -23,9 +25,13 @@ import structlog
 from pydantic import ValidationError
 
 from mlflow_flagsmith import __version__
-from mlflow_flagsmith.adapters.flagsmith_admin import AuthScheme, FlagsmithAdminClient
+from mlflow_flagsmith.adapters.flagsmith_admin import (
+    AuthScheme,
+    FlagsmithAdminClient,
+    FlagsmithExperimentLookup,
+)
 from mlflow_flagsmith.capabilities import experimentation_blocker
-from mlflow_flagsmith.config import AdminSettings, RouterSettings, ServeSettings
+from mlflow_flagsmith.config import AdminSettings, AuditSettings, RouterSettings, ServeSettings
 from mlflow_flagsmith.doctor import run_doctor
 from mlflow_flagsmith.errors import MlflowFlagsmithError
 from mlflow_flagsmith.experiments import (
@@ -377,25 +383,77 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     _configure_serve_logging(serve_settings.log_level)
 
     # Imported here so ``sync`` / ``doctor`` work without the serve extra installed.
+    import uvicorn
+
     from mlflow_flagsmith.runtime import RouterRuntime
     from mlflow_flagsmith.serving import create_app
 
-    app = create_app(lambda: RouterRuntime.from_settings(router_settings), settings=serve_settings)
-
-    import uvicorn
-
-    uvicorn.run(
-        app,
-        host=serve_settings.host,
-        port=serve_settings.port,
-        workers=1,
-        log_level=serve_settings.log_level,
-        access_log=False,
-        timeout_graceful_shutdown=_graceful_shutdown_seconds(
-            router_settings.shutdown_timeout_seconds
-        ),
-    )
+    with ExitStack() as resources:
+        app = create_app(
+            lambda: RouterRuntime.from_settings(router_settings),
+            settings=serve_settings,
+            extra_routers=_webhook_routers(router_settings.mlflow_tracking_uri, resources),
+        )
+        uvicorn.run(
+            app,
+            host=serve_settings.host,
+            port=serve_settings.port,
+            workers=1,
+            log_level=serve_settings.log_level,
+            access_log=False,
+            timeout_graceful_shutdown=_graceful_shutdown_seconds(
+                router_settings.shutdown_timeout_seconds
+            ),
+        )
     return EXIT_OK
+
+
+_ADMIN_CREDENTIAL_ENV = ("MLFLOW_FLAGSMITH_ADMIN_API_URL", "MLFLOW_FLAGSMITH_ADMIN_API_KEY")
+
+
+def _webhook_routers(tracking_uri: str | None, resources: ExitStack) -> tuple[Any, ...]:
+    """The audit webhook router, or nothing when no webhook is configured.
+
+    The webhook is opt-in: it is mounted only when ``MLFLOW_FLAGSMITH_WEBHOOK_SECRET``
+    is set or ``MLFLOW_FLAGSMITH_ALLOW_UNSIGNED`` is true, so a plain inference server
+    exposes no extra route. Clients it opens are registered on ``resources`` and
+    closed after uvicorn returns.
+    """
+    audit_settings = AuditSettings()
+    if audit_settings.webhook_secret is None and not audit_settings.allow_unsigned:
+        return ()
+
+    from mlflow import MlflowClient
+
+    from mlflow_flagsmith.adapters.mlflow_tags import MlflowAuditStore
+    from mlflow_flagsmith.webhook import WebhookHandler, create_webhook_router
+
+    # Validates the admin settings before any MLflow store is opened.
+    experiments = _experiment_lookup(resources)
+    handler = WebhookHandler(
+        audit_settings, MlflowAuditStore(MlflowClient(tracking_uri=tracking_uri)), experiments
+    )
+    structlog.get_logger(__name__).info("serve.webhook_mounted", path=audit_settings.webhook_path)
+    return (create_webhook_router(handler, audit_settings),)
+
+
+def _experiment_lookup(resources: ExitStack) -> FlagsmithExperimentLookup | None:
+    """Admin-API experiment lookup for the webhook, when admin credentials are configured.
+
+    Without it the webhook still records the environment default, but not the cohort
+    split of a running experiment. Partially configured admin settings are a
+    ``ValidationError`` rather than a silent downgrade.
+    """
+    if not any(os.environ.get(name) for name in _ADMIN_CREDENTIAL_ENV):
+        structlog.get_logger(__name__).warning(
+            "serve.webhook_without_experiment_lookup",
+            reason="admin API settings are not configured; experiment cohort tags are skipped",
+        )
+        return None
+    admin_settings = AdminSettings()
+    client = FlagsmithAdminClient.from_settings(admin_settings)
+    resources.callback(client.close)
+    return FlagsmithExperimentLookup(client, admin_settings.environment_key)
 
 
 def _dispatch(args: argparse.Namespace, settings: AdminSettings, deps: CliDeps, out: TextIO) -> int:

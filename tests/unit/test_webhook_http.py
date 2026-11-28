@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
 from mlflow_flagsmith.adapters.webhook_http import _content_length_error, create_webhook_router
-from mlflow_flagsmith.audit_apply import WebhookHandler
+from mlflow_flagsmith.audit_apply import WebhookHandler, WebhookOutcome
 from mlflow_flagsmith.config import AuditSettings
 from mlflow_flagsmith.errors import RegistryReadError
 from tests.unit.test_audit import SECRET, _flag_body, _sign
@@ -147,3 +149,27 @@ def test_create_webhook_router_reexport() -> None:
 
     router = exported(WebhookHandler(_settings(), FakeStore()), _settings())
     assert any(getattr(route, "path", None) == "/webhooks/flagsmith" for route in router.routes)
+
+
+def test_handler_runs_off_the_event_loop() -> None:
+    """MLflow and Admin API calls block; on the loop they would stall predictions."""
+    loops: list[bool] = []
+
+    class RecordingHandler(WebhookHandler):
+        def handle(self, body: bytes, signature: str | None) -> WebhookOutcome:
+            try:
+                asyncio.get_running_loop()
+                loops.append(True)
+            except RuntimeError:
+                loops.append(False)
+            return super().handle(body, signature)
+
+    settings = _settings()
+    app = FastAPI()
+    app.include_router(create_webhook_router(RecordingHandler(settings, FakeStore()), settings))
+    body = _flag_body()
+    response = TestClient(app).post(
+        "/webhooks/flagsmith", content=body, headers={"X-Flagsmith-Signature": _sign(body)}
+    )
+    assert response.status_code == 200
+    assert loops == [False]

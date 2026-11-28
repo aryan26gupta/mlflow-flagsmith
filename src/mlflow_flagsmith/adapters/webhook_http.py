@@ -1,7 +1,7 @@
 """FastAPI adapter for the Flagsmith webhook. FastAPI is imported lazily.
 
-The core package imports without the ``serve`` extra. Phase 5 mounts the router this
-module builds; this module does not create an application.
+The core package imports without the ``serve`` extra. ``mlflow-flagsmith serve`` mounts
+the router this module builds; this module does not create an application.
 
 Annotations are evaluated immediately (no ``from __future__ import annotations``).
 With postponed annotations FastAPI treats the ``Request`` parameter as a query field
@@ -27,12 +27,17 @@ def create_webhook_router(handler: WebhookHandler, settings: AuditSettings) -> A
     The router carries the full path. Include it on the application without an extra
     prefix.
 
+    ``handler.handle`` writes MLflow tags and may call the Flagsmith Admin API, both
+    blocking, so it runs in the threadpool. On the event loop it would stall every
+    other request the app is serving, including predictions.
+
     Raises:
         ImportError: fastapi is not installed.
     """
     try:
         from fastapi import APIRouter, Request
         from fastapi.responses import JSONResponse
+        from starlette.concurrency import run_in_threadpool
     except ImportError as err:
         raise ImportError(
             "fastapi is required to receive Flagsmith webhooks; install the 'serve' extra"
@@ -50,7 +55,7 @@ def create_webhook_router(handler: WebhookHandler, settings: AuditSettings) -> A
             return JSONResponse({"detail": "request body too large"}, status_code=413)
         signature = request.headers.get(SIGNATURE_HEADER)
         try:
-            outcome = handler.handle(body, signature)
+            outcome = await run_in_threadpool(handler.handle, body, signature)
         except WebhookSignatureError:
             return JSONResponse({"detail": "invalid signature"}, status_code=401)
         except WebhookPayloadError as err:

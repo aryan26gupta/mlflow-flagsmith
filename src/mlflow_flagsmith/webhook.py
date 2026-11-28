@@ -1,4 +1,4 @@
-"""Public webhook entry points for the serving app (Phase 5) to mount.
+"""Public webhook entry points; `mlflow-flagsmith serve` mounts the router.
 
 ``create_webhook_router`` imports FastAPI only when called, so importing this module
 does not require the ``serve`` extra.
