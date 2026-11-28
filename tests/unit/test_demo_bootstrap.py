@@ -220,6 +220,9 @@ def test_warehouse_segment_and_api_urls() -> None:
         segment_override_allocations({"challenger": 2})
     assert normalise_api_url("http://localhost:8000/api/v1/") == "http://localhost:8000/api/v1"
     assert events_url_for_admin_api("http://localhost:8000/api/v1") == "http://localhost:8000/api/"
+    host = WEBHOOK_URL.split("/")[2].split(":")[0]
+    assert "." in host
+    assert WEBHOOK_URL.endswith("/webhooks/flagsmith")
     with pytest.raises(ValueError, match="/api/v1"):
         normalise_api_url("http://localhost:8000")
 

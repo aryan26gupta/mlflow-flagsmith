@@ -55,8 +55,9 @@ services:
     command: [serve]
     environment:
       <<: *flagsmith-env
-      # Registration validates the webhook URL in this process, not only at delivery.
-      SSRF_ALLOWED_HOSTS: router
+      # Registration validates the webhook URL in this process. The host must be a
+      # dotted name (Django URLField) and listed here so the private address is allowed.
+      SSRF_ALLOWED_HOSTS: router.demo
     ports:
       - "8000:8000"
     depends_on:
@@ -81,8 +82,8 @@ services:
     command: [run-task-processor]
     environment:
       <<: *flagsmith-env
-      # Docker DNS name of the router, so webhook delivery may leave the compose network.
-      SSRF_ALLOWED_HOSTS: router
+      # Dotted alias: Flagsmith rejects the single-label name "router" as a webhook URL.
+      SSRF_ALLOWED_HOSTS: router.demo
     depends_on:
       migrate-db:
         condition: service_completed_successfully
@@ -92,6 +93,8 @@ services:
 
   mlflow:
     image: ghcr.io/mlflow/mlflow:v3.18.0
+    # The image has no entrypoint; its default command is `python3`.
+    entrypoint: ["mlflow"]
     command:
       - server
       - --host
@@ -103,6 +106,8 @@ services:
       - --artifacts-destination
       - /mlflow/artifacts
       - --serve-artifacts
+      - --allowed-hosts
+      - "*"
     volumes:
       - mlflow-data:/mlflow
     ports:
@@ -127,7 +132,9 @@ services:
       context: ..
       dockerfile: Dockerfile
       args:
-        INSTALL_DEMO: ${INSTALL_DEMO:-0}
+        # The demo extra pulls full MLflow (and torch). `mlflow.pyfunc` imports numpy,
+        # which mlflow-skinny does not install. Set INSTALL_DEMO=0 to build the slim image.
+        INSTALL_DEMO: ${INSTALL_DEMO:-1}
     env_file:
       - path: .env
         required: false
@@ -154,6 +161,10 @@ services:
       - hf-cache:/hf-home
     ports:
       - "8080:8080"
+    networks:
+      default:
+        aliases:
+          - router.demo
     depends_on:
       flagsmith:
         condition: service_healthy

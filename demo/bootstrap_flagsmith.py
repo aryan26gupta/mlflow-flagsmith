@@ -14,6 +14,7 @@ Usage (from the repo root)::
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import secrets
 import sys
@@ -23,6 +24,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import requests
+import structlog
 from pydantic import SecretStr
 
 from demo.bootstrap_logic import (
@@ -194,6 +196,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="write missing infra secrets and admin defaults, then exit",
     )
     args = parser.parse_args(argv)
+    structlog.configure(
+        wrapper_class=structlog.make_filtering_bound_logger(logging.WARNING),
+        logger_factory=structlog.PrintLoggerFactory(sys.stderr),
+    )
     try:
         if args.ensure_secrets_only:
             _ensure_secrets(args.env_file)
@@ -350,7 +356,13 @@ def _login(http: FlagsmithHttp, email: str, password: str) -> tuple[str, str]:
     status, body = http.request_status(
         "POST",
         "auth/users/",
-        json={"email": email, "password": password, "superuser": True},
+        json={
+            "email": email,
+            "password": password,
+            "first_name": "Demo",
+            "last_name": "Admin",
+            "superuser": True,
+        },
     )
     if status == 400 and not _email_taken(body):
         raise BootstrapError(f"could not create admin user: {http.redact(_brief(body))}")
@@ -585,7 +597,7 @@ def _ensure_segment_override(
         params={"environment": environment_id, "feature": _feature_id(admin, client_key)},
     )
     link = next((item for item in links if int(item.get("segment") or 0) == segment_id), None)
-    state = _segment_state(http, token, client_key, _feature_id(admin, client_key), link)
+    state = _segment_state(http, token, environment_id, _feature_id(admin, client_key), link)
     allocations = segment_override_allocations(option_ids)
     social_id = option_ids["social"]
     if state is not None and override_is_current(
@@ -604,7 +616,7 @@ def _ensure_segment_override(
             token=token,
             json={
                 "enabled": True,
-                "feature_state_value": "social",
+                "feature_state_value": {"type": "unicode", "string_value": "social"},
                 "feature_segment": {"segment": segment_id},
                 "multivariate_feature_state_values": [
                     {"multivariate_feature_option": option_id, "percentage_allocation": pct}
@@ -648,17 +660,18 @@ def _feature_id(admin: FlagsmithAdminClient, client_key: str) -> int:
 def _segment_state(
     http: FlagsmithHttp,
     token: str,
-    client_key: str,
+    environment_id: int,
     feature_id: int,
     link: Mapping[str, Any] | None,
 ) -> dict[str, Any] | None:
+    """The environment feature-state list omits segment overrides; this one includes them."""
     if link is None:
         return None
     link_id = int(link["id"])
     states = http.paginate(
-        f"environments/{client_key}/featurestates/",
+        "features/featurestates/",
         token=token,
-        params={"feature": feature_id},
+        params={"environment": environment_id, "feature": feature_id},
     )
     for item in states:
         if _link_id(item.get("feature_segment")) == link_id:

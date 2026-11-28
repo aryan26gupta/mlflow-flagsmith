@@ -26,7 +26,11 @@ SEGMENT_TRAIT = "source"
 SEGMENT_TRAIT_VALUE = "social"
 CONFIG_FLAG = "confidence_threshold"
 CONFIG_VALUE = "0.5"
-WEBHOOK_URL = "http://router:8080/webhooks/flagsmith"
+# Flagsmith 2.295.2 stores webhook URLs in Django's URLField, which rejects a
+# single-label host such as ``router`` ("Enter a valid URL"). ``router.demo`` is a
+# compose network alias of the router service, and SSRF_ALLOWED_HOSTS includes it
+# so the private address is allowed. The path is the audit receiver.
+WEBHOOK_URL = "http://router.demo:8080/webhooks/flagsmith"
 SERVER_KEY_NAME = "router"
 MASTER_KEY_NAME = "demo-bootstrap"
 
