@@ -12,6 +12,7 @@ from typing import Any
 from mlflow_flagsmith.admin_models import (
     Allocation,
     EnvironmentInfo,
+    EnvironmentWebhook,
     Experiment,
     ExperimentMetricRef,
     ExperimentResults,
@@ -50,6 +51,7 @@ class FakeAdmin:
         self.metrics: dict[str, list[Metric]] = {k: [] for k in environment_keys}
         self.experiments: dict[str, list[Experiment]] = {k: [] for k in environment_keys}
         self.results: dict[tuple[str, int], ExperimentResults | None] = {}
+        self.webhooks: dict[str, list[EnvironmentWebhook]] = {k: [] for k in environment_keys}
         self.server_info: ServerInfo = ServerInfo("2.295.2", True, False)
         self.calls: list[str] = []
         self.fail_on: dict[str, Exception] = {}
@@ -375,6 +377,36 @@ class FakeAdmin:
     ) -> ExperimentResults | None:
         self._enter("get_experiment_results")
         return self.results.get((environment_key, experiment_id))
+
+    def list_environment_webhooks(self, environment_key: str) -> tuple[EnvironmentWebhook, ...]:
+        self._enter("list_environment_webhooks")
+        self._env(environment_key)
+        return tuple(self.webhooks[environment_key])
+
+    def create_environment_webhook(
+        self, environment_key: str, url: str, secret: str, *, enabled: bool = True
+    ) -> EnvironmentWebhook:
+        self._enter("create_environment_webhook")
+        self._env(environment_key)
+        hook = EnvironmentWebhook(self._next_id(), url, enabled, secret)
+        self.webhooks[environment_key].append(hook)
+        return hook
+
+    def update_environment_webhook(
+        self,
+        environment_key: str,
+        webhook_id: int,
+        url: str,
+        secret: str,
+        *,
+        enabled: bool = True,
+    ) -> EnvironmentWebhook:
+        self._enter("update_environment_webhook")
+        self._env(environment_key)
+        items = self.webhooks[environment_key]
+        index = next(i for i, hook in enumerate(items) if hook.id == webhook_id)
+        items[index] = EnvironmentWebhook(webhook_id, url, enabled, secret)
+        return items[index]
 
 
 class FakeRegistryReader:

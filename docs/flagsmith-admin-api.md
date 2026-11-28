@@ -68,3 +68,7 @@ wrong-config connection, fixes it (`POST` or `PATCH`) and then calls the test en
 
 The SDK `events_api_url` must be the API base ending in `/api/`, not `/api/v1/`; the SDK appends the `v1/...`
 path itself. `doctor` warns when it does not match.
+
+## Environment webhooks
+
+`GET/POST /environments/{env_key}/webhooks/` and `PUT /environments/{env_key}/webhooks/{id}/` with `url`, `enabled`, and `secret`. The URL is rejected when it resolves to a private address. Payload, signature (`X-Flagsmith-Signature`, HMAC-SHA256 of the raw body), and retries are documented in [flagsmith-webhooks.md](flagsmith-webhooks.md).

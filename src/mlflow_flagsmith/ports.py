@@ -7,8 +7,11 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from mlflow_flagsmith.admin_models import (
+    EnvironmentDefault,
     EnvironmentInfo,
+    EnvironmentWebhook,
     Experiment,
+    ExperimentCohort,
     ExperimentResults,
     Feature,
     FeatureEnvState,
@@ -249,4 +252,92 @@ class FlagsmithAdminPort(Protocol):
         self, environment_key: str, experiment_id: int
     ) -> ExperimentResults | None:
         """Return cached results, or ``None`` when the server has not computed any."""
+        ...
+
+    def list_environment_webhooks(self, environment_key: str) -> tuple[EnvironmentWebhook, ...]:
+        """Return the environment's webhooks. ``secret`` is populated when the API sends it."""
+        ...
+
+    def create_environment_webhook(
+        self, environment_key: str, url: str, secret: str, *, enabled: bool = True
+    ) -> EnvironmentWebhook:
+        """Create an environment webhook. ``secret`` may be empty (unsigned deliveries)."""
+        ...
+
+    def update_environment_webhook(
+        self,
+        environment_key: str,
+        webhook_id: int,
+        url: str,
+        secret: str,
+        *,
+        enabled: bool = True,
+    ) -> EnvironmentWebhook:
+        """Replace an environment webhook's URL, secret and enabled flag."""
+        ...
+
+
+class ModelAuditStore(Protocol):
+    """Reads and writes the MLflow tags that record a Flagsmith flag change.
+
+    ``resolve_alias`` returns ``None`` when the alias is not on the model, and raises
+    ``RegistryReadError`` when the registered model itself cannot be read. Tag writes
+    raise ``RegistryReadError`` on failure. Tag values are strings.
+    """
+
+    def get_registered_model_tag(self, model_name: str, key: str) -> str | None:
+        """Return one registered-model tag, or ``None`` when it is unset."""
+        ...
+
+    def set_registered_model_tags(self, model_name: str, tags: Mapping[str, str]) -> None:
+        """Set registered-model tags. Existing tags not mentioned are left alone."""
+        ...
+
+    def set_model_version_tags(
+        self, model_name: str, version: str, tags: Mapping[str, str]
+    ) -> None:
+        """Set tags on one model version."""
+        ...
+
+    def delete_model_version_tag(self, model_name: str, version: str, key: str) -> None:
+        """Remove one model-version tag. Missing tags are not an error."""
+        ...
+
+    def resolve_alias(self, model_name: str, alias: str) -> str | None:
+        """Return the version ``alias`` points at, or ``None`` if the alias is absent."""
+        ...
+
+
+class ExperimentLookup(Protocol):
+    """Reads experiments for one feature so a flag webhook can record the cohort.
+
+    The environment webhook on Flagsmith 2.295.2 does not carry the experiment segment
+    override (see ``docs/flagsmith-webhooks.md``). Implementations raise
+    ``FlagsmithAdminError`` when the admin API cannot be reached, so the webhook
+    answers 500 and Flagsmith retries. A feature with no experiments returns an empty
+    tuple.
+    """
+
+    def experiments_for_feature(self, feature_name: str) -> tuple[ExperimentCohort, ...]:
+        """Return every experiment on ``feature_name``, active ones with their rollout."""
+        ...
+
+
+class FlagStateLookup(Protocol):
+    """Reads the current environment-default feature state.
+
+    An equal ``data.timestamp`` does not prove the payload body is the latest split:
+    Flagsmith's timestamp is the feature-state history date, and weight-only edits do
+    not advance it. The handler re-reads through this port instead of trusting that
+    body. Implementations raise ``FlagsmithAdminError`` when the admin API cannot be
+    read, so the webhook answers 500 and Flagsmith retries.
+    """
+
+    def environment_default(self, feature_name: str) -> EnvironmentDefault:
+        """Return the environment-default state of ``feature_name``.
+
+        Raises:
+            FlagsmithAdminError: the feature or its environment-default state could
+                not be read.
+        """
         ...

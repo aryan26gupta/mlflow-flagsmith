@@ -1,4 +1,5 @@
-"""Command-line interface: ``sync``, ``experiment``, ``warehouse``, ``doctor`` and ``serve``.
+"""Command-line interface: ``sync``, ``experiment``, ``warehouse``, ``doctor``, ``webhook``
+and ``serve``.
 
 Every mutating command is a **dry run** unless ``--apply`` is given: it prints the plan and
 exits ``3`` if changes are pending. Exit codes: ``0`` ok / applied, ``1`` error (including
@@ -13,8 +14,10 @@ import argparse
 import json
 import logging
 import math
+import os
 import sys
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from typing import Any, NoReturn, TextIO
 
@@ -22,9 +25,14 @@ import structlog
 from pydantic import ValidationError
 
 from mlflow_flagsmith import __version__
-from mlflow_flagsmith.adapters.flagsmith_admin import AuthScheme, FlagsmithAdminClient
+from mlflow_flagsmith.adapters.flagsmith_admin import (
+    AuthScheme,
+    FlagsmithAdminClient,
+    FlagsmithExperimentLookup,
+    FlagsmithFlagStateLookup,
+)
 from mlflow_flagsmith.capabilities import experimentation_blocker
-from mlflow_flagsmith.config import AdminSettings, RouterSettings, ServeSettings
+from mlflow_flagsmith.config import AdminSettings, AuditSettings, RouterSettings, ServeSettings
 from mlflow_flagsmith.doctor import run_doctor
 from mlflow_flagsmith.errors import MlflowFlagsmithError
 from mlflow_flagsmith.experiments import (
@@ -59,6 +67,7 @@ from mlflow_flagsmith.sync import (
     render_desired_summary,
 )
 from mlflow_flagsmith.warehouse import WarehouseExecutor, plan_warehouse, read_assessment
+from mlflow_flagsmith.webhook_admin import register_webhook_command
 
 AdminFactory = Callable[[AdminSettings, AuthScheme], FlagsmithAdminPort]
 ReaderFactory = Callable[[AdminSettings], RegistryAliasReader]
@@ -210,6 +219,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     sub.add_parser("doctor", parents=[common], help="read-only health checks")
+
+    webhook = sub.add_parser("webhook", help="manage the Flagsmith audit webhook")
+    wh_sub = webhook.add_subparsers(dest="webhook_command", required=True, parser_class=_Parser)
+    register = wh_sub.add_parser(
+        "register",
+        parents=[common],
+        help="create or update the environment webhook (secret from "
+        "MLFLOW_FLAGSMITH_WEBHOOK_SECRET, never a flag)",
+    )
+    _apply_option(register)
+    register.add_argument("--url", required=True, help="http(s) URL Flagsmith should POST to")
+    register.add_argument(
+        "--allow-unsigned",
+        action="store_true",
+        help="register with no signing secret (local dev only)",
+    )
     _add_serve_parser(sub)
     return parser
 
@@ -359,25 +384,89 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     _configure_serve_logging(serve_settings.log_level)
 
     # Imported here so ``sync`` / ``doctor`` work without the serve extra installed.
+    import uvicorn
+
     from mlflow_flagsmith.runtime import RouterRuntime
     from mlflow_flagsmith.serving import create_app
 
-    app = create_app(lambda: RouterRuntime.from_settings(router_settings), settings=serve_settings)
-
-    import uvicorn
-
-    uvicorn.run(
-        app,
-        host=serve_settings.host,
-        port=serve_settings.port,
-        workers=1,
-        log_level=serve_settings.log_level,
-        access_log=False,
-        timeout_graceful_shutdown=_graceful_shutdown_seconds(
-            router_settings.shutdown_timeout_seconds
-        ),
-    )
+    with ExitStack() as resources:
+        app = create_app(
+            lambda: RouterRuntime.from_settings(router_settings),
+            settings=serve_settings,
+            extra_routers=_webhook_routers(router_settings.mlflow_tracking_uri, resources),
+        )
+        uvicorn.run(
+            app,
+            host=serve_settings.host,
+            port=serve_settings.port,
+            workers=1,
+            log_level=serve_settings.log_level,
+            access_log=False,
+            timeout_graceful_shutdown=_graceful_shutdown_seconds(
+                router_settings.shutdown_timeout_seconds
+            ),
+        )
     return EXIT_OK
+
+
+_ADMIN_CREDENTIAL_ENV = ("MLFLOW_FLAGSMITH_ADMIN_API_URL", "MLFLOW_FLAGSMITH_ADMIN_API_KEY")
+
+
+def _webhook_routers(tracking_uri: str | None, resources: ExitStack) -> tuple[Any, ...]:
+    """The audit webhook router, or nothing when no webhook is configured.
+
+    The webhook is opt-in: it is mounted only when ``MLFLOW_FLAGSMITH_WEBHOOK_SECRET``
+    is set or ``MLFLOW_FLAGSMITH_ALLOW_UNSIGNED`` is true, so a plain inference server
+    exposes no extra route. Clients it opens are registered on ``resources`` and
+    closed after uvicorn returns.
+    """
+    audit_settings = AuditSettings()
+    if audit_settings.webhook_secret is None and not audit_settings.allow_unsigned:
+        return ()
+
+    from mlflow import MlflowClient
+
+    from mlflow_flagsmith.adapters.mlflow_tags import MlflowAuditStore
+    from mlflow_flagsmith.webhook import WebhookHandler, create_webhook_router
+
+    # Validates the admin settings before any MLflow store is opened.
+    experiments, flag_states = _experiment_lookup(resources)
+    handler = WebhookHandler(
+        audit_settings,
+        MlflowAuditStore(MlflowClient(tracking_uri=tracking_uri)),
+        experiments,
+        flag_states,
+    )
+    structlog.get_logger(__name__).info("serve.webhook_mounted", path=audit_settings.webhook_path)
+    return (create_webhook_router(handler, audit_settings),)
+
+
+def _experiment_lookup(
+    resources: ExitStack,
+) -> tuple[FlagsmithExperimentLookup | None, FlagsmithFlagStateLookup | None]:
+    """Admin-API lookups for the webhook, when admin credentials are configured.
+
+    Without them the webhook still records a strictly newer environment default, but
+    not the cohort split, and an equal-timestamp delivery is ignored: that tie is a
+    weight-only edit whose body cannot be ordered. Partially configured admin settings
+    are a ``ValidationError`` rather than a silent downgrade.
+    """
+    if not any(os.environ.get(name) for name in _ADMIN_CREDENTIAL_ENV):
+        structlog.get_logger(__name__).warning(
+            "serve.webhook_without_experiment_lookup",
+            reason=(
+                "admin API settings are not configured; experiment cohort tags are skipped "
+                "and equal-timestamp deliveries are ignored"
+            ),
+        )
+        return None, None
+    admin_settings = AdminSettings()
+    client = FlagsmithAdminClient.from_settings(admin_settings)
+    resources.callback(client.close)
+    return (
+        FlagsmithExperimentLookup(client, admin_settings.environment_key),
+        FlagsmithFlagStateLookup(client, admin_settings.environment_key),
+    )
 
 
 def _dispatch(args: argparse.Namespace, settings: AdminSettings, deps: CliDeps, out: TextIO) -> int:
@@ -386,6 +475,7 @@ def _dispatch(args: argparse.Namespace, settings: AdminSettings, deps: CliDeps, 
         "doctor": lambda: _cmd_doctor(args, settings, deps, out),
         "warehouse": lambda: _cmd_warehouse(args, settings, deps, out),
         "experiment": lambda: _cmd_experiment(args, settings, deps, out),
+        "webhook": lambda: _cmd_webhook(args, settings, deps, out),
     }
     return handlers[args.command]()
 
@@ -504,6 +594,16 @@ def _cmd_experiment(
     finally:
         admin.close()
     return _emit(args, out, f"experiment {command}", plan, result, f"experiment {command}")
+
+
+def _cmd_webhook(
+    args: argparse.Namespace, settings: AdminSettings, deps: CliDeps, out: TextIO
+) -> int:
+    admin = deps.admin(settings, args.auth)
+    try:
+        return register_webhook_command(args, settings, admin, out)
+    finally:
+        admin.close()
 
 
 def _plan_experiment(args: argparse.Namespace, settings: AdminSettings, ctx: Any) -> Plan:

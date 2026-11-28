@@ -58,6 +58,19 @@ class Allocation:
 
 
 @dataclass(frozen=True)
+class EnvironmentDefault:
+    """Live environment-default state, read back when a webhook timestamp ties.
+
+    ``variants`` are raw option values (not aliases) and their percentages. Callers parse
+    values with the same ``alias_of_value`` path as webhook bodies.
+    """
+
+    enabled: bool
+    control_value: str | None
+    variants: tuple[tuple[str | None, float], ...]
+
+
+@dataclass(frozen=True)
 class FeatureEnvState:
     """A feature's environment-default state: control value, enabled flag, allocations."""
 
@@ -117,6 +130,25 @@ class Experiment:
 
 
 @dataclass(frozen=True)
+class ExperimentCohort:
+    """One experiment's cohort, as the admin API reports it.
+
+    ``variants`` are raw option values (not aliases) and their share of the enrolled
+    cohort. ``rollout_percentage`` is the share of identities enrolled at all. Both are
+    empty once the rollout override has been deleted, which is what complete does.
+    """
+
+    experiment_id: int
+    name: str
+    feature_name: str
+    status: str
+    rollout_percentage: float | None
+    control_value: str | None
+    variants: tuple[tuple[str | None, float], ...]
+    ended_at: str | None = None
+
+
+@dataclass(frozen=True)
 class MetricResultSummary:
     """Per-variant statistics of one metric as the server computed them."""
 
@@ -168,3 +200,19 @@ class ServerInfo:
     version: str | None
     experimentation_enabled: bool | None
     is_saas: bool | None
+
+
+@dataclass(frozen=True, repr=False)
+class EnvironmentWebhook:
+    """An environment webhook. ``secret`` is omitted from ``repr``."""
+
+    id: int
+    url: str
+    enabled: bool
+    secret: str
+
+    def __repr__(self) -> str:
+        return (
+            f"EnvironmentWebhook(id={self.id}, url={self.url!r}, "
+            f"enabled={self.enabled}, secret='***')"
+        )

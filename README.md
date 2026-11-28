@@ -4,7 +4,7 @@ An MLflow plugin that routes inference requests between MLflow Model Registry al
 (e.g. `@champion`, `@challenger`) using Flagsmith multivariate flags with sticky
 per-identity bucketing, and records exposures and outcomes for experimentation.
 
-**Status:** pre-alpha. Routing, exposures, conversion tracking, the runtime lifecycle and an HTTP serving API are implemented.
+**Status:** pre-alpha. Routing, exposures, conversion tracking, the runtime lifecycle, an HTTP serving API and a Flagsmith webhook audit trail are implemented.
 
 ## Routing semantics
 
@@ -245,6 +245,82 @@ This process does not install signal handlers. Uvicorn owns `SIGTERM` and `SIGIN
 ### Scaling
 
 `serve` always starts **one worker**. Each OS process has its own runtime, its own Flagsmith client and its own refresher thread. Do not raise uvicorn's `--workers`: pass an app object and you cannot, and even via an import string that would be several independent routers. Scale by running more processes or containers, each with `mlflow-flagsmith serve`.
+
+## Audit trail
+
+Flagsmith POSTs to an environment webhook when the routing flag changes. `mlflow-flagsmith` verifies the signature, ignores other flags, and writes two splits onto the MLflow registered model: the environment default (what identities outside an experiment receive) and, when an experiment is active, the cohort split read from the Admin API. Wire format, retries, and why the cohort is not in the webhook body: [docs/flagsmith-webhooks.md](docs/flagsmith-webhooks.md).
+
+```sh
+export MLFLOW_FLAGSMITH_WEBHOOK_SECRET="$(openssl rand -hex 32)"
+mlflow-flagsmith webhook register \
+  --url https://models.example.com/webhooks/flagsmith \
+  --apply
+```
+
+The secret is read from `MLFLOW_FLAGSMITH_WEBHOOK_SECRET` only (never a flag). The command is a dry run until `--apply`. `--allow-unsigned` registers a webhook with no secret; the receiver then accepts unsigned bodies only when `MLFLOW_FLAGSMITH_ALLOW_UNSIGNED=true`, and it logs a warning. A configured secret always wins: a missing or wrong `X-Flagsmith-Signature` is HTTP 401 even if unsigned deliveries are allowed. The signature is HMAC-SHA256 (hex) of the raw body.
+
+`mlflow-flagsmith serve` mounts the receiver when `MLFLOW_FLAGSMITH_WEBHOOK_SECRET` is set or `MLFLOW_FLAGSMITH_ALLOW_UNSIGNED=true`; otherwise the route does not exist. When `MLFLOW_FLAGSMITH_ADMIN_API_URL` and `ADMIN_API_KEY` (plus `ENVIRONMENT_KEY`, the client-side key) are also set, it reads active experiments through the Admin API so cohort tags are recorded. Without admin settings it starts with a warning, records only a strictly newer environment default, and ignores equal-timestamp deliveries; partially configured admin settings stop startup. The receiver runs on the same process and port as `/v1/predict`, and its blocking MLflow and Admin API calls run in a worker thread. To mount it in your own FastAPI app, use `mlflow_flagsmith.webhook.create_webhook_router`. The route is `POST /webhooks/flagsmith` (`MLFLOW_FLAGSMITH_WEBHOOK_PATH`). Accepted, ignored, and stale deliveries return 200 so Flagsmith does not retry. A malformed body is 400, a body over `MLFLOW_FLAGSMITH_MAX_BODY_BYTES` (default 1 MiB) is 413, and an MLflow failure is 500 so Flagsmith retries.
+
+`MLFLOW_FLAGSMITH_ENVIRONMENT` optionally filters on the environment **name or numeric id** from the payload. The payload does not include the client API key.
+
+### Tags
+
+All tags use the prefix `flagsmith.`.
+
+On each **model version** the alias currently points at:
+
+| Tag | Value |
+| --- | --- |
+| `flagsmith.flag_key` | Feature name. |
+| `flagsmith.environment` | Environment name, or its id when the name is absent. |
+| `flagsmith.alias` | Comma-separated aliases that point at this version. |
+| `flagsmith.allocation_pct` | Sum of those aliases' percentages. Control is `100` minus the variant total. |
+| `flagsmith.enabled` | `true` or `false`. |
+| `flagsmith.last_change_at` | Time of this apply, UTC, `YYYY-MM-DDTHH:MM:SS.ffffffZ`. Not used for ordering. |
+| `flagsmith.change_id` | `EVENT:environment:feature:timestamp`, so a retry is the same id. |
+| `flagsmith.changed_by` | Short hash of the operator identity (see below). |
+| `flagsmith.source` | `FLAG_UPDATED` or `FLAG_DELETED`. |
+| `flagsmith.experiment.allocation_pct` | This version's share of the enrolled cohort. `0` after the experiment ends. |
+
+On the **registered model**, the same change tags plus `flagsmith.split` (JSON object of alias to percentage, keys sorted), `flagsmith.active_versions` (JSON list of version strings that currently hold an alias), and one ordering watermark per flag: `flagsmith.last_change_at.<environment_id>.<feature_id>`. The two suffixes are the numeric ids from the payload; a missing id falls back to the environment or feature name. `flagsmith.last_change_at` on its own is only the time of the last apply.
+
+While an experiment is active the model also carries:
+
+| Tag | Value |
+| --- | --- |
+| `flagsmith.experiment.id` | Flagsmith experiment id. |
+| `flagsmith.experiment.status` | `created`, `running`, `paused`, or `completed`. |
+| `flagsmith.experiment.split` | JSON cohort split. Control is the remainder inside the cohort. |
+| `flagsmith.experiment.rollout_pct` | Share of identities enrolled in the cohort. |
+| `flagsmith.experiment.last_change_at` | Time of the last experiment-tag apply. Not used for ordering. |
+| `flagsmith.experiment.last_change_at.<environment_id>.<feature_id>` | Ordering watermark for the cohort tags of that flag. Same key as the default watermark, so one flag cannot move another's. |
+| `flagsmith.experiment.change_id` | `experiment:{id}:{status}:{flag change id}`. |
+| `flagsmith.experiment.ended_at` | Empty while the experiment is open. The flag-change time once it is completed. |
+| `flagsmith.experiment.active_versions` | JSON list of versions that currently hold a non-zero cohort share. |
+
+**Ordering.** Flagsmith retries and can deliver out of order. `data.timestamp` is the environment feature-state history date, so a weight-only edit (variant percentages, or an experiment create/start that resets those percentages) does not move it, and intermediate states with that same timestamp can arrive after the final one. Ordering uses `flagsmith.last_change_at.<environment_id>.<feature_id>` for the environment default and `flagsmith.experiment.last_change_at.<environment_id>.<feature_id>` for the cohort, so two flags on one model do not share a watermark. An older timestamp is `stale` and writes nothing. A newer timestamp, or no watermark yet, is applied from the payload. An equal timestamp is not trusted: the receiver re-reads the current environment default from the Admin API and writes it when it differs from the stored split, or returns `duplicate` when it does not. The cohort lookup still runs for that applied re-read. With no admin lookup configured, an equal timestamp is `ignored` (`equal_timestamp_no_lookup`) and a warning is logged. The same `change_id` is a duplicate and is skipped before any of this; the id ends with a fingerprint of the split, because two states can share one history timestamp. A `FLAG_UPDATED` with no `previous_state` is feature creation: it is applied as the baseline (and logged with `created=true`) unless a newer watermark is already stored. `FLAG_DELETED` uses the keyed watermark and, on a tie, still applies the deleted state from the payload.
+
+**Versions that lose an alias.** A version that held an alias on the previous applied change, and that no alias in the new event resolves to, is not left advertising a stale percentage (that would claim it still receives traffic) and is not stripped (that would drop the fact that it used to). It is marked `flagsmith.allocation_pct=0` and `flagsmith.alias_removed_at` set to the change time. The other `flagsmith.*` tags stay, so the version still says which flag last moved the alias off it. A version that merely goes to 0% but still has the alias is updated in place and is not marked removed. A version that no longer exists in the registry is skipped so one deleted version cannot wedge retries.
+
+**Actor.** `changed_by` is an operator email or API-key name. The default stores `identity_hash` (first 12 hex characters of SHA-256) in `flagsmith.changed_by`. Set `MLFLOW_FLAGSMITH_AUDIT_RECORD_ACTOR_RAW=true` to store the raw value. The raw value is never written to logs; log lines carry the hash either way.
+
+A deleted flag (`FLAG_DELETED`) records every previous alias at 0% and `enabled=false`. Identity overrides and segment overrides that are not an experiment rollout (`experiment-{id}-rollout`) are ignored. On Flagsmith 2.295.2 the environment webhook does not include that rollout segment: experiment create emits a `FLAG_UPDATED` whose environment default is 100% control, and the handler then reads the active experiment from the Admin API (`GET /experiments/{id}/`, field `experiment_rollout`). This needs an `ExperimentLookup`: `serve` builds one from the admin settings, and an app that mounts the router itself passes one to `WebhookHandler`. A lookup failure is HTTP 500 so Flagsmith retries; the default tags are not written until the lookup succeeds. When the experiment is completed, the next environment-default `FLAG_UPDATED` sets `flagsmith.experiment.status=completed` and `flagsmith.experiment.ended_at`, zeroes `flagsmith.experiment.allocation_pct` on the versions that were in the cohort, and leaves `flagsmith.experiment.split` as the last cohort split. `flagsmith.split` is updated to the decision the server wrote onto the environment default.
+
+Option and control values are parsed with the same `parse_flag_value` the router uses, so `{"alias": "social"}` is recorded as `social`. A value that does not parse is recorded as the alias `invalid` and a warning is logged; the raw JSON is not stored and not logged.
+
+`AUDIT_LOG_CREATED` and `NEW_VERSION_PUBLISHED` are ignored; the per-state `FLAG_UPDATED` that accompanies a version publish is applied.
+
+Real delivery from the Flagsmith container to the host is blocked by Flagsmith's SSRF check (`host.docker.internal` resolves to a private address). Phase 6's compose file needs `SSRF_ALLOWED_HOSTS` (or a public URL) before a webhook can be registered at the host. See [docs/flagsmith-webhooks.md](docs/flagsmith-webhooks.md).
+
+## Run context provider
+
+The package registers `FlagsmithRunContextProvider` on MLflow's `mlflow.run_context_provider` entry point. MLflow calls it when a run starts.
+
+`in_context()` is true only when `MLFLOW_FLAGSMITH_FLAG_KEY` and `MLFLOW_FLAGSMITH_MODEL_NAME` are set and valid. Otherwise the provider stays out of the way, including when those settings are malformed.
+
+`tags()` adds `flagsmith.flag_key`, `flagsmith.model_name`, `flagsmith.default_alias`, `flagsmith.aliases` (when `ALIASES` is set), and `flagsmith.environment_name` when `MLFLOW_FLAGSMITH_ENVIRONMENT_NAME` is set or `ENVIRONMENT` is a non-numeric name. Secrets (environment keys, admin tokens, the webhook secret) are never tags.
+
+Set `MLFLOW_FLAGSMITH_CONTEXT_FETCH_SPLIT=true` to also read the live environment-default split through the admin API and add `flagsmith.split` and `flagsmith.enabled`. That call uses `MLFLOW_FLAGSMITH_CONTEXT_FETCH_TIMEOUT_SECONDS` (default `0.5`, maximum `2`) as the per-request timeout and needs `ADMIN_API_URL`, `ADMIN_API_KEY`, `ENVIRONMENT_KEY`, and `PROJECT_ID`. Any failure, including a timeout, is logged at debug and the static tags are still returned. The provider does not raise and does not call Flagsmith unless the fetch is enabled, so a normal run start does not wait on the network.
 
 ## Development
 

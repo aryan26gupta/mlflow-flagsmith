@@ -90,7 +90,23 @@ class InvalidSyncInputError(MlflowFlagsmithError):
 
 
 class RegistryReadError(MlflowFlagsmithError):
-    """The Model Registry could not be read."""
+    """The Model Registry could not be read or updated."""
+
+
+class WebhookSignatureError(MlflowFlagsmithError):
+    """The webhook signature is missing, unverifiable, or does not match the secret."""
+
+
+class WebhookPayloadError(MlflowFlagsmithError):
+    """The webhook body is not a JSON Flagsmith payload this receiver can parse.
+
+    The message names the structural problem only. It never includes the body, which can
+    carry the operator identity that changed the flag.
+    """
+
+
+class WebhookBodyTooLargeError(MlflowFlagsmithError):
+    """The webhook body exceeds the configured size limit."""
 
 
 class InputLimitError(MlflowFlagsmithError):

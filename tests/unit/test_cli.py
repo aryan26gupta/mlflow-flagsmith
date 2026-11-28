@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import io
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
+from starlette.testclient import TestClient
 
 from mlflow_flagsmith.adapters.flagsmith_admin import AuthScheme
 from mlflow_flagsmith.admin_models import ServerInfo
@@ -91,6 +93,7 @@ def test_every_documented_command_parses() -> None:
         ["experiment", "status", "--output", "json"],
         ["warehouse", "ensure", "--overwrite"],
         ["doctor", "-v"],
+        ["webhook", "register", "--url", "https://example.com/hook"],
     ):
         parser.parse_args(argv)
 
@@ -475,3 +478,103 @@ def test_serve_runs_uvicorn_once(monkeypatch: pytest.MonkeyPatch) -> None:
     # budget 4s plus the flush floor uvicorn must wait out
     assert captured["kwargs"]["timeout_graceful_shutdown"] == 5.0
     assert captured["app"].title == "mlflow-flagsmith"
+
+
+WEBHOOK_SECRET = "whsec-cli-test"  # noqa: S105  (fake test credential)
+
+
+def _serve_env(monkeypatch: pytest.MonkeyPatch, **extra: str) -> None:
+    for key, value in {
+        "FLAGSMITH_ENVIRONMENT_KEY": "ser.test",
+        "MODEL_NAME": "sentiment-classifier",
+        "FLAG_KEY": "sentiment-routing",
+        "ALIASES": "champion,challenger",
+        **extra,
+    }.items():
+        monkeypatch.setenv(f"MLFLOW_FLAGSMITH_{key}", value)
+
+
+def _serve_app(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> tuple[int, Any, list[dict[str, Any]]]:
+    """Run ``serve`` with uvicorn stubbed; return the app and the JSON log lines."""
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr("uvicorn.run", lambda app, **kwargs: captured.setdefault("app", app))
+    code, _out, err = Harness().run("serve")
+    assert code == 0, err
+    # MLflow's sqlite migrations also write plain-text lines to stderr.
+    lines = capsys.readouterr().err.splitlines()
+    logs = [json.loads(line) for line in lines if line.startswith("{")]
+    return code, captured["app"], logs
+
+
+def _webhook_status(app: Any, path: str) -> int:
+    # No ``with``: the lifespan (and a Flagsmith client) is not started.
+    return TestClient(app, raise_server_exceptions=False).post(path, content=b"{}").status_code
+
+
+def test_serve_without_webhook_settings_mounts_no_webhook(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _serve_env(monkeypatch)
+    _code, app, logs = _serve_app(monkeypatch, capsys)
+    assert _webhook_status(app, "/webhooks/flagsmith") == 404
+    assert not any(entry["event"].startswith("serve.webhook") for entry in logs)
+
+
+def test_serve_mounts_webhook_and_closes_the_admin_client(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    _serve_env(
+        monkeypatch,
+        MLFLOW_TRACKING_URI=f"sqlite:///{tmp_path / 'mlflow.db'}",
+        WEBHOOK_SECRET=WEBHOOK_SECRET,
+        WEBHOOK_PATH="/hooks/fs",
+        ENVIRONMENT_KEY="client-env-key",
+    )
+    closed: list[bool] = []
+    monkeypatch.setattr(
+        "mlflow_flagsmith.adapters.flagsmith_admin.FlagsmithAdminClient.close",
+        lambda self: closed.append(True),
+    )
+    _code, app, logs = _serve_app(monkeypatch, capsys)
+    assert _webhook_status(app, "/hooks/fs") == 401
+    assert closed == [True]
+    events = [entry["event"] for entry in logs]
+    assert "serve.webhook_mounted" in events
+    assert "serve.webhook_without_experiment_lookup" not in events
+    assert WEBHOOK_SECRET not in json.dumps(logs)
+
+
+def test_serve_unsigned_webhook_without_admin_settings_warns(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    monkeypatch.delenv("MLFLOW_FLAGSMITH_ADMIN_API_URL")
+    monkeypatch.delenv("MLFLOW_FLAGSMITH_ADMIN_API_KEY")
+    _serve_env(
+        monkeypatch,
+        ALLOW_UNSIGNED="true",
+        MLFLOW_TRACKING_URI=f"sqlite:///{tmp_path / 'mlflow.db'}",
+    )
+    _code, app, logs = _serve_app(monkeypatch, capsys)
+    assert _webhook_status(app, "/webhooks/flagsmith") == 400
+    assert any(
+        entry["event"] == "serve.webhook_without_experiment_lookup"
+        and entry["level"] == "warning"
+        and "equal-timestamp" in entry["reason"]
+        for entry in logs
+    )
+
+
+def test_serve_partial_admin_settings_exit_one_without_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("MLFLOW_FLAGSMITH_ADMIN_API_KEY")
+    _serve_env(monkeypatch, WEBHOOK_SECRET=WEBHOOK_SECRET)
+    ran: list[Any] = []
+    monkeypatch.setattr("uvicorn.run", lambda app, **kwargs: ran.append(app))
+    code, _out, err = Harness().run("serve")
+    assert code == 1
+    assert ran == []
+    assert "admin_api_key" in err
+    assert WEBHOOK_SECRET not in err
