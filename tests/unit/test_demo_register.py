@@ -7,17 +7,21 @@ from typing import Any
 
 import pytest
 from demo.register_models import (
+    _MODEL_FILE,
     ALIASES,
     SOURCE_TAG,
-    SentimentModel,
     alias_source_tag,
+    model_config_for,
+    register_aliases,
+    should_skip_registration,
+    source_tag,
+)
+from demo.sentiment_model import (
+    SentimentModel,
     coerce_texts,
     collapse_scores,
     normalize_pipeline_output,
-    register_aliases,
     sentiment_class,
-    should_skip_registration,
-    source_tag,
     tiny_sentiment,
 )
 from mlflow.exceptions import MlflowException
@@ -32,11 +36,24 @@ SOCIAL = ALIASES["social"]
 
 
 def test_import_does_not_load_transformers_torch_or_datasets() -> None:
-    import demo.register_models  # noqa: F401
+    import demo.register_models
+    import demo.sentiment_model
+
+    del demo.register_models, demo.sentiment_model
 
     assert "transformers" not in sys.modules
     assert "torch" not in sys.modules
     assert "datasets" not in sys.modules
+
+
+def test_model_file_is_self_contained_and_logged_as_code() -> None:
+    source = _MODEL_FILE.read_text(encoding="utf-8")
+    assert "import demo" not in source
+    assert "from demo" not in source
+    assert "mlflow.models.set_model" in source
+    assert _MODEL_FILE.name == "sentiment_model.py"
+    config = model_config_for(CHAMPION, "champion", tiny=True)
+    assert config == {"source_model": CHAMPION, "alias": "champion", "tiny": True}
 
 
 def test_collapse_scores_binary_labels() -> None:
@@ -150,9 +167,17 @@ def test_tiny_model_predict_returns_one_record_per_string() -> None:
     labels = [row["label"] for row in model.predict(None, ["great", "terrible"])]
     assert labels == ["positive", "negative"]
     assert model.predict(None, []) == []
-    state = model.__getstate__()
-    assert state["_pipeline"] is None
-    assert state["alias"] == "champion"
+
+
+def test_model_config_configures_a_fresh_instance() -> None:
+    model = SentimentModel()
+
+    class _Context:
+        def __init__(self) -> None:
+            self.model_config = {"source_model": CHAMPION, "alias": "champion", "tiny": True}
+
+    model.load_context(_Context())
+    assert model.predict(None, ["a great movie"]) == [{"label": "positive", "score": 1.0}]
 
 
 def test_source_tag_and_skip_decision() -> None:
@@ -199,9 +224,9 @@ def test_register_aliases_skips_a_matching_source_tag() -> None:
     )
     logged: list[str] = []
 
-    def log_version(model: SentimentModel, *, model_name: str, alias: str) -> str:
+    def log_version(config: dict[str, Any], *, model_name: str, alias: str) -> str:
         del model_name
-        assert model.tiny is True
+        assert config == model_config_for(ALIASES[alias], alias, tiny=True)
         logged.append(alias)
         return "9"
 
