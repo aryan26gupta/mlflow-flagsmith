@@ -20,6 +20,7 @@ from mlflow_flagsmith.admin_models import (
     MULTIVARIATE,
     STRING_OPTION_TYPE,
     Allocation,
+    EnvironmentDefault,
     EnvironmentInfo,
     EnvironmentWebhook,
     Experiment,
@@ -698,6 +699,52 @@ class FlagsmithExperimentLookup:
                     )
                 )
         return tuple(found)
+
+
+class FlagsmithFlagStateLookup:
+    """``FlagStateLookup`` over :class:`FlagsmithAdminClient` for one environment.
+
+    The environment-default row comes from ``featurestates`` (the same read
+    ``get_environment_state`` uses). Option *values* are not on that row — it carries
+    option ids — so they are joined from the feature's multivariate options. Values
+    stay raw; the handler parses them with ``alias_of_value``.
+    """
+
+    def __init__(self, client: FlagsmithAdminClient, environment_key: str) -> None:
+        self._client = client
+        self._environment_key = environment_key
+
+    def environment_default(self, feature_name: str) -> EnvironmentDefault:
+        try:
+            environment = self._client.get_environment(self._environment_key)
+            feature = self._client.find_feature(environment.project_id, feature_name)
+            state = (
+                None
+                if feature is None
+                else self._client.get_environment_state(self._environment_key, feature.id)
+            )
+        except FlagsmithAdminError as err:
+            raise FlagsmithAdminError(
+                f"cannot read the environment default for {feature_name!r}: {err}",
+                status_code=err.status_code,
+                method=err.method,
+                path=err.path,
+            ) from err
+        if feature is None or state is None:
+            raise FlagsmithAdminError(
+                f"environment default for {feature_name!r} was not found",
+                method="GET",
+                path="featurestates",
+            )
+        values = {option.id: option.value for option in feature.options}
+        return EnvironmentDefault(
+            enabled=state.enabled,
+            control_value=state.control_value,
+            variants=tuple(
+                (values.get(allocation.option_id), allocation.percentage)
+                for allocation in state.allocations
+            ),
+        )
 
 
 def _parse_experiment(item: Any, environment_key: str) -> Experiment:

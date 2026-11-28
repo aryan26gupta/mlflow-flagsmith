@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Literal
 
 import structlog
 
@@ -39,22 +40,27 @@ from mlflow_flagsmith.audit import (
     TAG_SPLIT,
     AliasAllocation,
     AuditRecord,
-    Disposition,
     ExperimentRecord,
     Ignore,
     OutcomeName,
     allocations_from_values,
     decide,
     delivery_disposition,
+    experiment_last_change_tag,
     format_pct,
+    last_change_tag,
     parse_timestamp,
     parse_webhook,
     split_json,
     verify_signature,
+    with_live_state,
 )
 from mlflow_flagsmith.config import AuditSettings
 from mlflow_flagsmith.errors import RegistryReadError, WebhookPayloadError
-from mlflow_flagsmith.ports import ExperimentLookup, ModelAuditStore
+from mlflow_flagsmith.ports import ExperimentLookup, FlagStateLookup, ModelAuditStore
+
+EQUAL_TIMESTAMP_NO_LOOKUP = "equal_timestamp_no_lookup"
+"""Outcome reason when a tied timestamp cannot be resolved because no admin lookup is configured."""
 
 
 @dataclass(frozen=True)
@@ -74,12 +80,14 @@ class WebhookHandler:
         settings: AuditSettings,
         store: ModelAuditStore,
         experiments: ExperimentLookup | None = None,
+        flag_states: FlagStateLookup | None = None,
         *,
         logger: structlog.stdlib.BoundLogger | None = None,
     ) -> None:
         self._settings = settings
         self._store = store
         self._experiments = experiments
+        self._flag_states = flag_states
         self._log = logger or structlog.get_logger(__name__)
 
     def handle(self, body: bytes, signature: str | None) -> WebhookOutcome:
@@ -123,6 +131,7 @@ class WebhookHandler:
             flag_key=decision.flag_key,
             actor=decision.actor_hash,
             source=decision.source,
+            created=isinstance(decision, AuditRecord) and decision.created,
         )
         return outcome
 
@@ -132,11 +141,14 @@ class WebhookHandler:
             record,
             stored_change_id=self._store.get_registered_model_tag(model, TAG_CHANGE_ID),
             stored_at=_stored_time(
-                self._store.get_registered_model_tag(model, TAG_LAST_CHANGE_AT), self._log
+                self._store.get_registered_model_tag(model, last_change_tag(record.watermark_key)),
+                self._log,
             ),
         )
         if disposition == "stale":
             return WebhookOutcome("stale", change_id=record.change_id)
+        if disposition == "equal":
+            return self._apply_live_default(record)
         # Look up before writing the default high-water mark. A failure here is retryable
         # and must not leave the default change recorded without the cohort.
         experiment_outcome = self._sync_experiment_from_lookup(record)
@@ -147,6 +159,36 @@ class WebhookHandler:
             return WebhookOutcome("applied", change_id=record.change_id)
         return WebhookOutcome(disposition, change_id=record.change_id)
 
+    def _apply_live_default(self, record: AuditRecord) -> WebhookOutcome:
+        """Apply the current environment default for a timestamp that did not move.
+
+        The payload body may be a late intermediate state. The admin API is the source
+        of the split. A lookup that is not configured cannot tell those apart, so the
+        delivery is ignored and Flagsmith does not retry it.
+        """
+        if self._flag_states is None:
+            self._log.warning(
+                "webhook.equal_timestamp_no_lookup",
+                flag_key=record.flag_key,
+                reason=EQUAL_TIMESTAMP_NO_LOOKUP,
+            )
+            return WebhookOutcome(
+                "ignored", reason=EQUAL_TIMESTAMP_NO_LOOKUP, change_id=record.change_id
+            )
+        live = self._flag_states.environment_default(record.flag_key)
+        allocations = allocations_from_values(
+            control_value=live.control_value,
+            variant_values=live.variants,
+            default_alias=self._settings.default_alias,
+        )
+        if _recorded_matches(self._store, self._settings.model_name, live.enabled, allocations):
+            return WebhookOutcome("duplicate", change_id=record.change_id)
+        refreshed = with_live_state(record, enabled=live.enabled, allocations=allocations)
+        # Same order as a normal apply: cohort lookup failure must not advance the default.
+        self._sync_experiment_from_lookup(refreshed)
+        _write_record(refreshed, self._store, self._settings.model_name, self._log)
+        return WebhookOutcome("applied", change_id=refreshed.change_id)
+
     def _apply_segment_experiment(self, record: ExperimentRecord) -> WebhookOutcome:
         """Record a cohort that arrived on the webhook itself.
 
@@ -155,7 +197,10 @@ class WebhookHandler:
         """
         model = self._settings.model_name
         stored_at = _stored_time(
-            self._store.get_registered_model_tag(model, TAG_EXPERIMENT_LAST_CHANGE_AT), self._log
+            self._store.get_registered_model_tag(
+                model, experiment_last_change_tag(record.watermark_key)
+            ),
+            self._log,
         )
         if stored_at is not None and record.changed_at < stored_at:
             return WebhookOutcome("stale", change_id=record.change_id)
@@ -284,6 +329,9 @@ def _write_record(
             **common,
             TAG_SPLIT: split_json(record.allocations),
             TAG_ACTIVE_VERSIONS: json.dumps(sorted(by_version), separators=(",", ":")),
+            # Ordering reads this keyed tag. ``flagsmith.last_change_at`` stays the
+            # human-readable time of the last apply, including on model versions.
+            last_change_tag(record.watermark_key): record.timestamp,
         },
     )
 
@@ -351,6 +399,7 @@ def _write_experiment(
             if rollout_percentage is not None
             else "",
             TAG_EXPERIMENT_LAST_CHANGE_AT: record.timestamp,
+            experiment_last_change_tag(record.watermark_key): record.timestamp,
             TAG_EXPERIMENT_CHANGE_ID: change_id,
             TAG_EXPERIMENT_ENDED_AT: ended_at,
             TAG_EXPERIMENT_ACTIVE_VERSIONS: json.dumps(sorted(by_version), separators=(",", ":")),
@@ -389,6 +438,7 @@ def _mark_experiment_completed(
         TAG_EXPERIMENT_STATUS: "completed",
         TAG_EXPERIMENT_ENDED_AT: record.timestamp,
         TAG_EXPERIMENT_LAST_CHANGE_AT: record.timestamp,
+        experiment_last_change_tag(record.watermark_key): record.timestamp,
         TAG_EXPERIMENT_CHANGE_ID: change_id,
         TAG_EXPERIMENT_ACTIVE_VERSIONS: "[]",
     }
@@ -404,16 +454,34 @@ def _experiment_disposition(
     record: AuditRecord | ExperimentRecord,
     change_id: str,
     log: structlog.stdlib.BoundLogger,
-) -> Disposition:
+) -> Literal["apply", "stale", "duplicate"]:
     stored_id = store.get_registered_model_tag(model_name, TAG_EXPERIMENT_CHANGE_ID)
     stored_at = _stored_time(
-        store.get_registered_model_tag(model_name, TAG_EXPERIMENT_LAST_CHANGE_AT), log
+        store.get_registered_model_tag(
+            model_name, experiment_last_change_tag(record.watermark_key)
+        ),
+        log,
     )
     if stored_id == change_id:
         return "duplicate"
     if stored_at is not None and record.changed_at < stored_at:
         return "stale"
     return "apply"
+
+
+def _recorded_matches(
+    store: ModelAuditStore,
+    model_name: str,
+    enabled: bool,
+    allocations: tuple[AliasAllocation, ...],
+) -> bool:
+    """True when the registered model already shows this environment default."""
+    stored_split = store.get_registered_model_tag(model_name, TAG_SPLIT)
+    stored_enabled = store.get_registered_model_tag(model_name, TAG_ENABLED)
+    if stored_split is None or stored_enabled is None:
+        return False
+    enabled_text = "true" if enabled else "false"
+    return stored_split == split_json(allocations) and stored_enabled == enabled_text
 
 
 def _experiment_is_open(store: ModelAuditStore, model_name: str) -> bool:

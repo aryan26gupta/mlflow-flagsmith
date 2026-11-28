@@ -12,7 +12,7 @@ import hmac
 import json
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -62,7 +62,7 @@ NEW_VERSION_PUBLISHED = "NEW_VERSION_PUBLISHED"
 _FLAG_EVENTS = frozenset({FLAG_UPDATED, FLAG_DELETED})
 
 OutcomeName = Literal["applied", "ignored", "stale", "duplicate"]
-Disposition = Literal["apply", "stale", "duplicate"]
+Disposition = Literal["apply", "stale", "duplicate", "equal"]
 
 _IGNORE_OTHER_FLAG = "other_flag"
 _IGNORE_OTHER_ENVIRONMENT = "other_environment"
@@ -211,7 +211,12 @@ class AliasAllocation:
 
 @dataclass(frozen=True, repr=False)
 class AuditRecord:
-    """What to write to MLflow for one accepted flag change."""
+    """What to write to MLflow for one accepted flag change.
+
+    ``created`` is true when this ``FLAG_UPDATED`` had no ``previous_state``: Flagsmith
+    sends that shape for a brand-new feature, and ``timestamp`` is then the feature's
+    creation time. ``watermark_key`` is the per-flag ordering identity.
+    """
 
     flag_key: str
     enabled: bool
@@ -223,6 +228,10 @@ class AuditRecord:
     actor_hash: str
     environment_label: str
     allocations: tuple[AliasAllocation, ...]
+    environment_id: int | None
+    feature_id: int | None
+    watermark_key: str
+    created: bool
 
     def __repr__(self) -> str:
         return (
@@ -259,6 +268,7 @@ class ExperimentRecord:
     actor_hash: str
     environment_label: str
     allocations: tuple[AliasAllocation, ...]
+    watermark_key: str
 
     def __repr__(self) -> str:
         return (
@@ -325,6 +335,34 @@ def decide(
     )
 
 
+def watermark_key(
+    *,
+    environment_id: int | None,
+    feature_id: int | None,
+    environment_name: str | None,
+    feature_name: str,
+) -> str:
+    """Identity of one flag in one environment, used as the suffix of the ordering tag.
+
+    Numeric ids are used when the payload has them. A missing id falls back to the
+    name, which is the only identity available then. Dots and digits are valid in an
+    MLflow tag key.
+    """
+    environment = str(environment_id) if environment_id is not None else (environment_name or "")
+    feature = str(feature_id) if feature_id is not None else feature_name
+    return f"{environment}.{feature}"
+
+
+def last_change_tag(key: str) -> str:
+    """Registered-model tag that stores the ordering watermark for one flag."""
+    return f"{TAG_LAST_CHANGE_AT}.{key}"
+
+
+def experiment_last_change_tag(key: str) -> str:
+    """Registered-model tag that stores the experiment ordering watermark for one flag."""
+    return f"{TAG_EXPERIMENT_LAST_CHANGE_AT}.{key}"
+
+
 def delivery_disposition(
     record: AuditRecord,
     *,
@@ -334,15 +372,39 @@ def delivery_disposition(
     """Decide whether this delivery may write.
 
     An equal ``change_id`` is a retry of the event already recorded (``duplicate``).
-    An older timestamp than the one stored on the model is ``stale`` and must not
-    overwrite it. Equal timestamps with a different id are applied: Flagsmith's
-    timestamps are microsecond history dates, so a tie is the later write we saw.
+    An older timestamp than the keyed watermark is ``stale``. A newer timestamp, or no
+    watermark, is applied from the payload. An equal timestamp is not ordered by
+    arrival: Flagsmith stamps ``data.timestamp`` from the environment feature-state
+    history row, and a weight-only edit does not advance that row, so the caller
+    re-reads the live environment default (``equal``). ``FLAG_DELETED`` keeps the
+    previous rule and is applied on a tie, from its own body.
     """
     if stored_change_id and stored_change_id == record.change_id:
         return "duplicate"
     if stored_at is not None and record.changed_at < stored_at:
         return "stale"
+    if stored_at is not None and record.changed_at == stored_at and record.source != FLAG_DELETED:
+        return "equal"
     return "apply"
+
+
+def with_live_state(
+    record: AuditRecord,
+    *,
+    enabled: bool,
+    allocations: tuple[AliasAllocation, ...],
+) -> AuditRecord:
+    """Replace the payload split with the live environment default.
+
+    The change id is recomputed so it fingerprints the split that will be stored.
+    The timestamp is unchanged, because a weight-only edit does not move it.
+    """
+    feature_part = record.feature_id if record.feature_id is not None else record.flag_key
+    env_part = record.environment_id if record.environment_id is not None else ""
+    change_id = _change_id(
+        record.source, env_part, feature_part, record.timestamp, allocations=allocations
+    )
+    return replace(record, enabled=enabled, change_id=change_id, allocations=allocations)
 
 
 def experiment_id_from_segment_name(name: str) -> int | None:
@@ -476,6 +538,12 @@ def _decide_flag(
     label = state.environment_name or (
         str(state.environment_id) if state.environment_id is not None else ""
     )
+    key = watermark_key(
+        environment_id=state.environment_id,
+        feature_id=state.feature_id,
+        environment_name=state.environment_name,
+        feature_name=state.feature_name or flag_key,
+    )
     if state.experiment_id is not None:
         return ExperimentRecord(
             experiment_id=state.experiment_id,
@@ -497,6 +565,7 @@ def _decide_flag(
             actor_hash=actor_hash,
             environment_label=label,
             allocations=allocations,
+            watermark_key=key,
         )
     if state.segment_set:
         return Ignore(_IGNORE_NOT_DEFAULT)
@@ -513,6 +582,10 @@ def _decide_flag(
         actor_hash=actor_hash,
         environment_label=label,
         allocations=allocations,
+        environment_id=state.environment_id,
+        feature_id=state.feature_id,
+        watermark_key=key,
+        created=event.event_type == FLAG_UPDATED and event.previous_state is None,
     )
 
 

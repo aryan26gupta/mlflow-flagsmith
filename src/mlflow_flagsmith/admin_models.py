@@ -58,6 +58,19 @@ class Allocation:
 
 
 @dataclass(frozen=True)
+class EnvironmentDefault:
+    """Live environment-default state, read back when a webhook timestamp ties.
+
+    ``variants`` are raw option values (not aliases) and their percentages. Callers parse
+    values with the same ``alias_of_value`` path as webhook bodies.
+    """
+
+    enabled: bool
+    control_value: str | None
+    variants: tuple[tuple[str | None, float], ...]
+
+
+@dataclass(frozen=True)
 class FeatureEnvState:
     """A feature's environment-default state: control value, enabled flag, allocations."""
 

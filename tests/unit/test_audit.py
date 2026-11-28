@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
@@ -21,9 +21,11 @@ from mlflow_flagsmith.audit import (
     decide,
     delivery_disposition,
     format_pct,
+    last_change_tag,
     parse_webhook,
     split_percentages,
     verify_signature,
+    watermark_key,
 )
 from mlflow_flagsmith.errors import WebhookPayloadError, WebhookSignatureError
 from mlflow_flagsmith.identity import identity_hash
@@ -48,20 +50,26 @@ def _state(
     identity: int | None = None,
     segment: dict[str, Any] | None = None,
     env_name: str = "production",
-    env_id: int = 7,
+    env_id: int | None = 7,
+    feature_id: int | None = 4,
 ) -> dict[str, Any]:
+    feature: dict[str, Any] = {
+        "name": name,
+        "created_date": TS,
+        "default_enabled": False,
+        "description": None,
+        "initial_value": "champion",
+        "project": {"id": 1, "name": "p"},
+        "type": "MULTIVARIATE",
+    }
+    if feature_id is not None:
+        feature["id"] = feature_id
+    environment: dict[str, Any] = {"name": env_name}
+    if env_id is not None:
+        environment["id"] = env_id
     return {
-        "feature": {
-            "id": 4,
-            "name": name,
-            "created_date": TS,
-            "default_enabled": False,
-            "description": None,
-            "initial_value": "champion",
-            "project": {"id": 1, "name": "p"},
-            "type": "MULTIVARIATE",
-        },
-        "environment": {"id": env_id, "name": env_name},
+        "feature": feature,
+        "environment": environment,
         "identity": identity,
         "identity_identifier": None,
         "feature_segment": segment,
@@ -459,34 +467,75 @@ def test_audit_log_environment_filter() -> None:
     assert decision.reason == "other_environment"
 
 
-def test_delivery_order() -> None:
-    older = _record()
-    # same payload is the same change id
-    assert delivery_disposition(
-        older, stored_change_id=older.change_id, stored_at=older.changed_at
-    ) == ("duplicate")
-    later_stored = datetime(2021, 6, 18, 9, 0, tzinfo=timezone.utc)
-    assert delivery_disposition(older, stored_change_id="other", stored_at=later_stored) == "stale"
+def test_watermark_key_prefers_ids() -> None:
     assert (
-        delivery_disposition(older, stored_change_id="other", stored_at=older.changed_at) == "apply"
+        watermark_key(
+            environment_id=7,
+            feature_id=4,
+            environment_name="production",
+            feature_name=FLAG,
+        )
+        == "7.4"
     )
-    later = datetime(2021, 6, 18, 8, 0, tzinfo=timezone.utc)
-    moved = AuditRecord(
-        flag_key=older.flag_key,
-        enabled=older.enabled,
-        changed_at=later,
-        timestamp="2021-06-18T08:00:00.000000Z",
-        change_id="FLAG_UPDATED:7:4:2021-06-18T08:00:00.000000Z",
-        source=older.source,
-        actor=older.actor,
-        actor_hash=older.actor_hash,
-        environment_label=older.environment_label,
-        allocations=older.allocations,
+    assert (
+        watermark_key(
+            environment_id=None,
+            feature_id=None,
+            environment_name="production",
+            feature_name=FLAG,
+        )
+        == f"production.{FLAG}"
     )
-    assert delivery_disposition(
-        moved, stored_change_id=older.change_id, stored_at=older.changed_at
-    ) == ("apply")
-    assert delivery_disposition(older, stored_change_id=None, stored_at=None) == "apply"
+    assert (
+        watermark_key(
+            environment_id=7,
+            feature_id=None,
+            environment_name="production",
+            feature_name=FLAG,
+        )
+        == f"7.{FLAG}"
+    )
+    assert last_change_tag("7.4") == "flagsmith.last_change_at.7.4"
+
+
+@pytest.mark.parametrize(
+    ("stored_offset_s", "same_change_id", "source", "expected"),
+    [
+        (0, True, FLAG_UPDATED, "duplicate"),
+        (60, False, FLAG_UPDATED, "stale"),
+        (0, False, FLAG_UPDATED, "equal"),
+        (0, False, FLAG_DELETED, "apply"),
+        (-60, False, FLAG_UPDATED, "apply"),
+    ],
+)
+def test_delivery_order(
+    stored_offset_s: int, same_change_id: bool, source: str, expected: str
+) -> None:
+    record = _record()
+    if source == FLAG_DELETED:
+        record = AuditRecord(
+            flag_key=record.flag_key,
+            enabled=False,
+            changed_at=record.changed_at,
+            timestamp=record.timestamp,
+            change_id="deleted",
+            source=FLAG_DELETED,
+            actor=record.actor,
+            actor_hash=record.actor_hash,
+            environment_label=record.environment_label,
+            allocations=record.allocations,
+            environment_id=record.environment_id,
+            feature_id=record.feature_id,
+            watermark_key=record.watermark_key,
+            created=False,
+        )
+    stored_at = record.changed_at + timedelta(seconds=stored_offset_s)
+    stored_id = record.change_id if same_change_id else "other"
+    assert delivery_disposition(record, stored_change_id=stored_id, stored_at=stored_at) == expected
+
+
+def test_delivery_with_no_watermark_is_applied() -> None:
+    assert delivery_disposition(_record(), stored_change_id=None, stored_at=None) == "apply"
 
 
 def test_format_pct() -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 from fastapi import FastAPI
@@ -104,6 +105,35 @@ def test_body_limit() -> None:
 def test_content_length_header(header: str | None, expected: tuple[str, int] | None) -> None:
     settings = _settings(max_body_bytes=32)
     assert _content_length_error(header, settings) == expected
+
+
+def test_flag_state_lookup_failure_is_500() -> None:
+    from mlflow_flagsmith.errors import FlagsmithAdminError
+    from tests.unit.test_audit_apply import FakeFlagState
+
+    store = FakeStore()
+    settings = _settings()
+    handler = WebhookHandler(
+        settings, store, None, FakeFlagState(error=FlagsmithAdminError("admin down"))
+    )
+    app = FastAPI()
+    app.include_router(create_webhook_router(handler, settings))
+    client = TestClient(app, raise_server_exceptions=False)
+    body = _flag_body()
+    accepted = client.post(
+        "/webhooks/flagsmith", content=body, headers={"X-Flagsmith-Signature": _sign(body)}
+    )
+    assert accepted.status_code == 200
+    changed = json.loads(body)
+    changed["data"]["new_state"]["multivariate_feature_state_values"][0][
+        "percentage_allocation"
+    ] = 50
+    encoded = json.dumps(changed).encode()
+    failed = client.post(
+        "/webhooks/flagsmith", content=encoded, headers={"X-Flagsmith-Signature": _sign(encoded)}
+    )
+    assert failed.status_code == 500
+    assert store.version_tags["2"]["flagsmith.allocation_pct"] == "20"
 
 
 def test_registry_failure_is_500() -> None:

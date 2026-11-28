@@ -29,6 +29,7 @@ from mlflow_flagsmith.adapters.flagsmith_admin import (
     AuthScheme,
     FlagsmithAdminClient,
     FlagsmithExperimentLookup,
+    FlagsmithFlagStateLookup,
 )
 from mlflow_flagsmith.capabilities import experimentation_blocker
 from mlflow_flagsmith.config import AdminSettings, AuditSettings, RouterSettings, ServeSettings
@@ -429,31 +430,43 @@ def _webhook_routers(tracking_uri: str | None, resources: ExitStack) -> tuple[An
     from mlflow_flagsmith.webhook import WebhookHandler, create_webhook_router
 
     # Validates the admin settings before any MLflow store is opened.
-    experiments = _experiment_lookup(resources)
+    experiments, flag_states = _experiment_lookup(resources)
     handler = WebhookHandler(
-        audit_settings, MlflowAuditStore(MlflowClient(tracking_uri=tracking_uri)), experiments
+        audit_settings,
+        MlflowAuditStore(MlflowClient(tracking_uri=tracking_uri)),
+        experiments,
+        flag_states,
     )
     structlog.get_logger(__name__).info("serve.webhook_mounted", path=audit_settings.webhook_path)
     return (create_webhook_router(handler, audit_settings),)
 
 
-def _experiment_lookup(resources: ExitStack) -> FlagsmithExperimentLookup | None:
-    """Admin-API experiment lookup for the webhook, when admin credentials are configured.
+def _experiment_lookup(
+    resources: ExitStack,
+) -> tuple[FlagsmithExperimentLookup | None, FlagsmithFlagStateLookup | None]:
+    """Admin-API lookups for the webhook, when admin credentials are configured.
 
-    Without it the webhook still records the environment default, but not the cohort
-    split of a running experiment. Partially configured admin settings are a
-    ``ValidationError`` rather than a silent downgrade.
+    Without them the webhook still records a strictly newer environment default, but
+    not the cohort split, and an equal-timestamp delivery is ignored: that tie is a
+    weight-only edit whose body cannot be ordered. Partially configured admin settings
+    are a ``ValidationError`` rather than a silent downgrade.
     """
     if not any(os.environ.get(name) for name in _ADMIN_CREDENTIAL_ENV):
         structlog.get_logger(__name__).warning(
             "serve.webhook_without_experiment_lookup",
-            reason="admin API settings are not configured; experiment cohort tags are skipped",
+            reason=(
+                "admin API settings are not configured; experiment cohort tags are skipped "
+                "and equal-timestamp deliveries are ignored"
+            ),
         )
-        return None
+        return None, None
     admin_settings = AdminSettings()
     client = FlagsmithAdminClient.from_settings(admin_settings)
     resources.callback(client.close)
-    return FlagsmithExperimentLookup(client, admin_settings.environment_key)
+    return (
+        FlagsmithExperimentLookup(client, admin_settings.environment_key),
+        FlagsmithFlagStateLookup(client, admin_settings.environment_key),
+    )
 
 
 def _dispatch(args: argparse.Namespace, settings: AdminSettings, deps: CliDeps, out: TextIO) -> int:

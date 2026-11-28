@@ -9,12 +9,18 @@ import pytest
 from pydantic import SecretStr
 from structlog.testing import capture_logs
 
-from mlflow_flagsmith.admin_models import ExperimentCohort
-from mlflow_flagsmith.audit import TAG_ACTIVE_VERSIONS, TAG_ALIAS_REMOVED_AT, TAG_CHANGED_BY
-from mlflow_flagsmith.audit_apply import WebhookHandler
+from mlflow_flagsmith.admin_models import EnvironmentDefault, ExperimentCohort
+from mlflow_flagsmith.audit import (
+    FLAG_DELETED,
+    TAG_ACTIVE_VERSIONS,
+    TAG_ALIAS_REMOVED_AT,
+    TAG_CHANGED_BY,
+    last_change_tag,
+)
+from mlflow_flagsmith.audit_apply import EQUAL_TIMESTAMP_NO_LOOKUP, WebhookHandler
 from mlflow_flagsmith.config import AuditSettings
 from mlflow_flagsmith.errors import FlagsmithAdminError, RegistryReadError, WebhookSignatureError
-from tests.unit.test_audit import EMAIL, SECRET, _flag_body, _sign
+from tests.unit.test_audit import EMAIL, FLAG, SECRET, TS, _body, _flag_body, _sign, _state
 
 MODEL = "sentiment-classifier"
 
@@ -138,11 +144,12 @@ def test_missing_removed_version_does_not_block_the_newer_event() -> None:
     body = json.dumps(moved).encode()
     assert WebhookHandler(_settings(), store).handle(body, _sign(body)).outcome == "applied"
     assert store.model_tags["flagsmith.last_change_at"].startswith("2021-06-18T08:00:00")
+    assert store.model_tags[last_change_tag("7.4")].startswith("2021-06-18T08:00:00")
 
 
 def test_unreadable_stored_timestamp_does_not_block() -> None:
     store = FakeStore()
-    store.model_tags["flagsmith.last_change_at"] = "not-a-timestamp"
+    store.model_tags[last_change_tag("7.4")] = "not-a-timestamp"
     assert _handle(store, _flag_body()) == "applied"
 
 
@@ -282,7 +289,7 @@ def test_completing_an_experiment_marks_the_cohort_and_rewrites_the_default() ->
 
 def test_stale_delivery_does_not_consult_the_experiment_lookup() -> None:
     store = FakeStore()
-    store.model_tags["flagsmith.last_change_at"] = "2022-01-01T00:00:00.000000Z"
+    store.model_tags[last_change_tag("7.4")] = "2022-01-01T00:00:00.000000Z"
     lookup = FakeLookup(error=FlagsmithAdminError("should not be called"))
     body = _flag_body()
     outcome = WebhookHandler(_settings(), store, lookup).handle(body, _sign(body))
@@ -325,3 +332,208 @@ def test_unresolved_alias_still_records_the_split() -> None:
     assert _handle(store, _flag_body()) == "applied"
     assert "challenger" in store.model_tags["flagsmith.split"]
     assert "2" not in store.version_tags
+
+
+class FakeFlagState:
+    def __init__(
+        self,
+        *,
+        enabled: bool = True,
+        control: str | None = "champion",
+        variants: tuple[tuple[str | None, float], ...] = (("challenger", 5.0), ("social", 5.0)),
+        error: Exception | None = None,
+    ) -> None:
+        self.enabled = enabled
+        self.control = control
+        self.variants = variants
+        self.error = error
+        self.calls = 0
+
+    def environment_default(self, feature_name: str) -> EnvironmentDefault:
+        assert feature_name == FLAG
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        return EnvironmentDefault(
+            enabled=self.enabled, control_value=self.control, variants=self.variants
+        )
+
+
+def _retimed(body: bytes, timestamp: str, **state_kwargs: object) -> bytes:
+    payload = json.loads(body)
+    payload["data"]["timestamp"] = timestamp
+    if state_kwargs:
+        payload["data"]["new_state"] = _state(**state_kwargs)  # type: ignore[arg-type]
+    return json.dumps(payload).encode()
+
+
+def test_equal_timestamp_applies_the_lookup_not_the_payload() -> None:
+    store = FakeStore()
+    assert _handle(store, _flag_body()) == "applied"
+    assert json.loads(store.model_tags["flagsmith.split"])["challenger"] == 20
+    # Same timestamp, a different split in the body. The live default is 5/5.
+    body = _retimed(_flag_body(), TS, variants={"challenger": 50, "social": 10})
+    lookup = FakeFlagState(variants=(("challenger", 5.0), ('{"alias": "social"}', 5.0)))
+    with capture_logs() as logs:
+        outcome = WebhookHandler(_settings(), store, None, lookup).handle(body, _sign(body))
+    assert outcome.outcome == "applied"
+    assert lookup.calls == 1
+    assert json.loads(store.model_tags["flagsmith.split"]) == {
+        "challenger": 5,
+        "champion": 90,
+        "social": 5,
+    }
+    assert "50" not in store.model_tags["flagsmith.split"]
+    assert '{"alias"' not in json.dumps(store.model_tags)
+    assert '{"alias"' not in json.dumps(logs)
+    assert store.version_tags["2"]["flagsmith.allocation_pct"] == "5"
+
+
+def test_equal_timestamp_with_the_same_split_is_a_duplicate() -> None:
+    store = FakeStore()
+    assert _handle(store, _flag_body()) == "applied"
+    first = dict(store.model_tags)
+    body = _retimed(_flag_body(), TS, variants={"challenger": 50, "social": 10})
+    lookup = FakeFlagState(variants=(("challenger", 20.0), ("social", 10.0)))
+    outcome = WebhookHandler(_settings(), store, None, lookup).handle(body, _sign(body))
+    assert outcome.outcome == "duplicate"
+    assert lookup.calls == 1
+    assert store.model_tags == first
+
+
+def test_equal_timestamp_without_a_lookup_is_ignored() -> None:
+    store = FakeStore()
+    assert _handle(store, _flag_body()) == "applied"
+    first = dict(store.model_tags)
+    body = _retimed(_flag_body(), TS, variants={"challenger": 50, "social": 10})
+    with capture_logs() as logs:
+        outcome = WebhookHandler(_settings(), store).handle(body, _sign(body))
+    assert outcome.outcome == "ignored"
+    assert outcome.reason == EQUAL_TIMESTAMP_NO_LOOKUP
+    assert store.model_tags == first
+    assert any(
+        entry["event"] == "webhook.equal_timestamp_no_lookup" and entry["log_level"] == "warning"
+        for entry in logs
+    )
+
+
+def test_flag_creation_is_the_baseline_and_an_older_creation_is_stale() -> None:
+    store = FakeStore()
+    created_body = _body(
+        "FLAG_UPDATED",
+        {"changed_by": EMAIL, "timestamp": TS, "new_state": _state(variants={"challenger": 0})},
+    )
+    with capture_logs() as logs:
+        outcome = WebhookHandler(_settings(), store).handle(created_body, _sign(created_body))
+    assert outcome.outcome == "applied"
+    assert any(entry.get("created") is True for entry in logs)
+    assert store.model_tags[last_change_tag("7.4")].startswith("2021-06-18T07:50:26")
+    newer = _retimed(_flag_body(), "2021-06-18T08:00:00.000000Z")
+    assert WebhookHandler(_settings(), store).handle(newer, _sign(newer)).outcome == "applied"
+    split = store.model_tags["flagsmith.split"]
+    older_create = _body(
+        "FLAG_UPDATED",
+        {
+            "changed_by": EMAIL,
+            "timestamp": "2021-06-18T07:00:00.000000Z",
+            "new_state": _state(variants={"challenger": 0}),
+        },
+    )
+    with capture_logs() as logs:
+        stale = WebhookHandler(_settings(), store).handle(older_create, _sign(older_create))
+    assert stale.outcome == "stale"
+    assert any(entry.get("created") is True for entry in logs)
+    assert store.model_tags["flagsmith.split"] == split
+    assert store.model_tags[last_change_tag("7.4")].startswith("2021-06-18T08:00:00")
+
+
+def test_watermarks_are_independent_per_flag_and_environment() -> None:
+    store = FakeStore()
+    assert _handle(store, _flag_body()) == "applied"
+    other = _body(
+        "FLAG_UPDATED",
+        {
+            "changed_by": EMAIL,
+            "timestamp": "2021-06-18T09:00:00.000000Z",
+            "new_state": _state(name="other-routing", feature_id=8),
+            "previous_state": _state(name="other-routing", feature_id=8, enabled=False),
+        },
+    )
+    assert (
+        WebhookHandler(_settings(flag_key="other-routing"), store)
+        .handle(other, _sign(other))
+        .outcome
+        == "applied"
+    )
+    other_env = _body(
+        "FLAG_UPDATED",
+        {
+            "changed_by": EMAIL,
+            "timestamp": "2021-06-18T10:00:00.000000Z",
+            "new_state": _state(env_id=9, env_name="staging"),
+            "previous_state": _state(env_id=9, env_name="staging", enabled=False),
+        },
+    )
+    assert (
+        WebhookHandler(_settings(), store).handle(other_env, _sign(other_env)).outcome == "applied"
+    )
+    assert store.model_tags[last_change_tag("7.4")].startswith("2021-06-18T07:50:26")
+    assert store.model_tags[last_change_tag("7.8")].startswith("2021-06-18T09:00:00")
+    assert store.model_tags[last_change_tag("9.4")].startswith("2021-06-18T10:00:00")
+    older = _retimed(_flag_body(), "2020-01-01T00:00:00.000000Z")
+    assert WebhookHandler(_settings(), store).handle(older, _sign(older)).outcome == "stale"
+    assert store.model_tags[last_change_tag("7.8")].startswith("2021-06-18T09:00:00")
+    assert store.model_tags[last_change_tag("9.4")].startswith("2021-06-18T10:00:00")
+
+
+def test_names_are_the_watermark_when_ids_are_absent() -> None:
+    store = FakeStore()
+    body = _flag_body(feature_id=None, env_id=None)
+    assert _handle(store, body) == "applied"
+    assert last_change_tag(f"production.{FLAG}") in store.model_tags
+
+
+def test_equal_timestamp_lookup_failure_writes_nothing() -> None:
+    store = FakeStore()
+    assert _handle(store, _flag_body()) == "applied"
+    first = dict(store.model_tags)
+    body = _retimed(_flag_body(), TS, variants={"challenger": 50, "social": 10})
+    lookup = FakeFlagState(error=FlagsmithAdminError("timed out"))
+    with pytest.raises(FlagsmithAdminError, match="timed out"):
+        WebhookHandler(_settings(), store, None, lookup).handle(body, _sign(body))
+    assert store.model_tags == first
+
+
+def test_deleted_flag_on_an_equal_timestamp_still_applies_the_body() -> None:
+    store = FakeStore()
+    assert _handle(store, _flag_body()) == "applied"
+    deleted = _body(
+        FLAG_DELETED,
+        {"changed_by": "", "timestamp": TS, "new_state": None, "previous_state": _state()},
+    )
+    lookup = FakeFlagState(error=FlagsmithAdminError("should not be called"))
+    outcome = WebhookHandler(_settings(), store, None, lookup).handle(deleted, _sign(deleted))
+    assert outcome.outcome == "applied"
+    assert lookup.calls == 0
+    assert store.model_tags["flagsmith.enabled"] == "false"
+    assert json.loads(store.model_tags["flagsmith.split"])["champion"] == 0
+
+
+def test_equal_timestamp_reread_still_records_the_live_cohort() -> None:
+    store = FakeStore()
+    assert _handle(store, _flag_body()) == "applied"
+    body = _retimed(_flag_body(), TS, variants={"challenger": 50, "social": 10})
+    outcome = WebhookHandler(
+        _settings(),
+        store,
+        FakeLookup((_cohort(),)),
+        FakeFlagState(variants=(("challenger", 0.0), ("social", 0.0))),
+    ).handle(body, _sign(body))
+    assert outcome.outcome == "applied"
+    split = json.loads(store.model_tags["flagsmith.split"])
+    assert split == {"challenger": 0, "champion": 100, "social": 0}
+    assert store.model_tags["flagsmith.experiment.status"] == "running"
+    assert store.model_tags["flagsmith.experiment.rollout_pct"] == "40"
+    assert store.model_tags["flagsmith.experiment.last_change_at.7.4"].startswith(
+        "2021-06-18T07:50:26"
+    )

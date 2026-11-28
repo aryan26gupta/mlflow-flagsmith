@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from mlflow_flagsmith.admin_models import (
+    EnvironmentDefault,
     EnvironmentInfo,
     EnvironmentWebhook,
     Experiment,
@@ -319,4 +320,24 @@ class ExperimentLookup(Protocol):
 
     def experiments_for_feature(self, feature_name: str) -> tuple[ExperimentCohort, ...]:
         """Return every experiment on ``feature_name``, active ones with their rollout."""
+        ...
+
+
+class FlagStateLookup(Protocol):
+    """Reads the current environment-default feature state.
+
+    An equal ``data.timestamp`` does not prove the payload body is the latest split:
+    Flagsmith's timestamp is the feature-state history date, and weight-only edits do
+    not advance it. The handler re-reads through this port instead of trusting that
+    body. Implementations raise ``FlagsmithAdminError`` when the admin API cannot be
+    read, so the webhook answers 500 and Flagsmith retries.
+    """
+
+    def environment_default(self, feature_name: str) -> EnvironmentDefault:
+        """Return the environment-default state of ``feature_name``.
+
+        Raises:
+            FlagsmithAdminError: the feature or its environment-default state could
+                not be read.
+        """
         ...

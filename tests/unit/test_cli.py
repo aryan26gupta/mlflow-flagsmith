@@ -559,7 +559,9 @@ def test_serve_unsigned_webhook_without_admin_settings_warns(
     _code, app, logs = _serve_app(monkeypatch, capsys)
     assert _webhook_status(app, "/webhooks/flagsmith") == 400
     assert any(
-        entry["event"] == "serve.webhook_without_experiment_lookup" and entry["level"] == "warning"
+        entry["event"] == "serve.webhook_without_experiment_lookup"
+        and entry["level"] == "warning"
+        and "equal-timestamp" in entry["reason"]
         for entry in logs
     )
 

@@ -12,6 +12,7 @@ from mlflow_flagsmith.adapters.flagsmith_admin import (
     AdminCredential,
     FlagsmithAdminClient,
     FlagsmithExperimentLookup,
+    FlagsmithFlagStateLookup,
     credential_from_settings,
 )
 from mlflow_flagsmith.admin_models import (
@@ -548,6 +549,44 @@ def test_environment_webhook_list_create_and_update() -> None:
     assert session.calls[1]["json"]["secret"] == "whsec"  # noqa: S105
     assert session.calls[2]["method"] == "PUT"
     assert session.calls[2]["url"].endswith("/webhooks/8/")
+
+
+def test_flag_state_lookup_joins_raw_option_values() -> None:
+    option = {**OPTION, "string_value": '{"alias": "social"}'}
+    feature = {**FEATURE, "multivariate_options": [option]}
+    client, session = make(
+        FakeResponse(200, {"id": 1, "api_key": "k", "name": "n", "project": 3}),
+        FakeResponse(200, {"next": None, "results": [feature]}),
+        FakeResponse(200, {"next": None, "results": [STATE]}),
+    )
+    found = FlagsmithFlagStateLookup(client, "k").environment_default("flag")
+    assert found.enabled is True
+    assert found.control_value == "champion"
+    assert found.variants == (('{"alias": "social"}', 10.0),)
+    assert session.calls[1]["url"].endswith("/projects/3/features/")
+    assert session.calls[2]["params"] == {"feature": 2, "page": 1}
+
+
+def test_flag_state_lookup_reports_a_missing_feature_or_state() -> None:
+    env = FakeResponse(200, {"id": 1, "api_key": "k", "name": "n", "project": 3})
+    missing_feature, _ = make(env, FakeResponse(200, {"next": None, "results": []}))
+    with pytest.raises(FlagsmithAdminError, match="not found"):
+        FlagsmithFlagStateLookup(missing_feature, "k").environment_default("flag")
+    missing_state, _ = make(
+        FakeResponse(200, {"id": 1, "api_key": "k", "name": "n", "project": 3}),
+        FakeResponse(200, {"next": None, "results": [FEATURE]}),
+        FakeResponse(200, {"next": None, "results": []}),
+    )
+    with pytest.raises(FlagsmithAdminError, match="not found"):
+        FlagsmithFlagStateLookup(missing_state, "k").environment_default("flag")
+
+
+def test_flag_state_lookup_wraps_admin_errors() -> None:
+    client, _session = make(FakeResponse(503, {"detail": "unavailable"}))
+    with pytest.raises(FlagsmithAdminError, match="environment default for 'flag'") as caught:
+        FlagsmithFlagStateLookup(client, "k").environment_default("flag")
+    assert caught.value.__cause__ is not None
+    assert caught.value.status_code == 503
 
 
 def test_webhook_errors_redact_the_webhook_secret() -> None:
