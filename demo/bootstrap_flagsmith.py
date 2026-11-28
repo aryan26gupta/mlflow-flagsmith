@@ -625,17 +625,21 @@ def _ensure_segment_override(
             },
         )
         return "created"
+    # Segment overrides are not addressable at
+    # ``/environments/{key}/featurestates/{id}/`` (Flagsmith 2.295.2 returns 404).
+    # ``PUT /features/featurestates/{id}/`` accepts them when the value is the
+    # typed object, not a bare string, and ``environment`` is the numeric id.
+    segment_link = int(link["id"]) if link is not None else state.get("feature_segment")
     http.request(
         "PUT",
-        f"environments/{client_key}/featurestates/{int(state['id'])}/",
+        f"features/featurestates/{int(state['id'])}/",
         token=token,
         json={
             "feature": _feature_id(admin, client_key),
+            "environment": environment_id,
             "enabled": True,
-            "feature_state_value": "social",
-            "feature_segment": int(link["id"])
-            if link is not None
-            else state.get("feature_segment"),
+            "feature_state_value": {"type": "unicode", "string_value": "social"},
+            "feature_segment": segment_link,
             "multivariate_feature_state_values": _mv_payload(state, allocations),
         },
     )
