@@ -50,15 +50,50 @@ jobs:
       - run: uv run pytest tests/unit --cov=mlflow_flagsmith --cov-fail-under=90
 
   integration:
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-      - run: uv sync --frozen --all-extras
-      # TODO: start docker compose services (Flagsmith, MLflow) in a later phase.
-      - run: uv run pytest -m integration
-        env:
-          RUN_INTEGRATION: "1"
+      # Dev dependencies only. The demo extra pulls torch; this job uses tiny models.
+      - run: uv sync --frozen
+      - name: Flagsmith, MLflow, tiny models, light router
+        run: |
+          set -euo pipefail
+          cp demo/.env.example demo/.env
+          make demo-up
+          make demo-bootstrap
+          set -a
+          # shellcheck disable=SC1091
+          . ./demo/.env
+          set +a
+          export FLAGSMITH_LOCAL_COMPOSE_PROJECT=mlflow-flagsmith-demo
+          make test-integration
+          make demo-models TINY=1
+          INSTALL_DEMO=0 make demo-up-router
+          make demo-simulate | tee /tmp/simulate.txt
+          uv run python - <<'PY'
+          from pathlib import Path
+          text = Path("/tmp/simulate.txt").read_text(encoding="utf-8")
+          print(text)
+          aliases = []
+          for line in text.splitlines():
+              parts = line.split()
+              if len(parts) < 2 or not parts[1].isdigit():
+                  continue
+              if int(parts[1]) > 0:
+                  aliases.append(parts[0])
+          if len(aliases) < 2:
+              raise SystemExit(
+                  "expected requests on more than one alias, saw " + (text or "<empty>")
+              )
+          print("smoke aliases:", ", ".join(aliases))
+          PY
+      - name: Compose logs
+        if: failure()
+        run: docker compose -f demo/docker-compose.yml --env-file demo/.env --profile demo logs --no-color
+      - name: Tear down
+        if: always()
+        run: make demo-down

@@ -73,12 +73,15 @@ def _psql(query: str, **variables: int) -> str:
         if not isinstance(value, int):
             raise TypeError(f"{name} must be an int")
         bindings.extend(["-v", f"{name}={value}"])
+    project = os.environ.get("FLAGSMITH_LOCAL_COMPOSE_PROJECT", "flagsmith-local")
+    command = ["docker", "compose", "-p", project]
+    # The demo stack's compose file is not named compose.yaml at the repo root.
+    # The scratch `flagsmith-local` project keeps discovering its own file.
+    if project == "mlflow-flagsmith-demo":
+        command.extend(["-f", "demo/docker-compose.yml", "--env-file", "demo/.env"])
     completed = subprocess.run(  # noqa: S603
-        [  # noqa: S607
-            "docker",
-            "compose",
-            "-p",
-            os.environ.get("FLAGSMITH_LOCAL_COMPOSE_PROJECT", "flagsmith-local"),
+        [
+            *command,
             "exec",
             "-T",
             "postgres",
