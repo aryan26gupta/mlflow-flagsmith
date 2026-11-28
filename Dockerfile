@@ -4,7 +4,8 @@
 # models-from-code pyfunc (it includes numpy and pandas, which mlflow.pyfunc
 # imports and mlflow-skinny does not). Pass --build-arg INSTALL_DEMO=1 to also
 # install the `demo` extra (transformers, torch, datasets) for the real
-# Hugging Face classifiers. The default is the light image.
+# Hugging Face classifiers. On Linux the lock pins the CPU torch wheel.
+# The default is the light image.
 
 FROM python:3.12-slim-bookworm
 

@@ -7,7 +7,7 @@ Local Flagsmith, MLflow, and the `mlflow-flagsmith` router, using the
 
 - Docker, with Compose v2.
 - `uv` on the host (the Makefile runs the bootstrap, model registration, and simulator through it).
-- Disk for the real-model router image. The built image is 20.6 GB (`docker images` reports `mlflow-flagsmith-demo-router` at 20.6GB; `docker image inspect` size is 20555747409 bytes). Docker's build cache for that image was about 14 GB. The Docker VM used here has 8 GB of RAM. A cold `uv sync` of the demo extra pulls CUDA torch wheels, which is why the image is that large. The tiny path does not.
+- Disk for the real-model router image. Linux installs `torch` from the PyTorch CPU index, so the image is 4.71 GB (`docker images` reports `mlflow-flagsmith-demo-router` at 4.71GB; `docker image inspect` size is 4706085917 bytes). The rebuild that produced it took 170 seconds (the `uv sync` layer was 51 seconds, exporting and unpacking 116 seconds). The previous CUDA wheel build was 20.6 GB and spent 413 seconds exporting layers. The tiny path does not install torch.
 - Laptop path: `make demo-models TINY=1` and `INSTALL_DEMO=0 make demo-up-router`. The tiny models are keyword classifiers. They do not download weights, and the router image does not install torch.
 
 Port 8000 must be free. Another Flagsmith stack on that port has to be stopped first (`docker compose -p <project> stop`, not `down -v`).
@@ -24,18 +24,18 @@ make demo
 
 That runs `demo-up`, `demo-bootstrap`, `demo-models`, `demo-up-router`, then a short offline `demo-simulate`.
 
-A cold image export of the torch router took 413 seconds (358 seconds of that was exporting layers). The first start then spent about 5.5 minutes downloading Hugging Face weights before `/healthz` returned 200, and an earlier healthcheck window marked the container unhealthy first. The router healthcheck `start_period` is 12 minutes so a later `make demo-up-router` waits that out. A successful probe during the window still counts, so the light image does not sit for 12 minutes.
+The router healthcheck `start_period` is 12 minutes so a cold Hugging Face download can finish before Compose gives up. A successful probe during that window still counts, so the light image does not sit for 12 minutes.
 
-With the image and the Hugging Face cache already warm, `make demo` then finished in 51 seconds (01:22:05 to 01:22:56 IST). The router process started 30 seconds in and logged `runtime_started` 12 seconds later. The simulate at the end of that run, with `challenger` left at 40% and the social segment still on, was:
+With the CPU image and the Hugging Face cache already warm, bringing the stack up, bootstrapping, starting the router, and simulating took about a minute. The router container became healthy in that window. `make demo-simulate` (40 offline users, seed 0), with `challenger` left at 40% and the social segment still on, was:
 
 ```text
 alias        requests accuracy   p50_ms   p95_ms   errors
-challenger          9    1.000    884.2   1930.5        0
-champion           19    1.000    130.2    413.7        0
-social             12    1.000    265.9   1016.7        0
+challenger          9    1.000    751.6   3504.1        0
+champion           19    1.000    140.6    550.9        0
+social             12    1.000    273.3   2284.0        0
 ```
 
-Those are the real models (registered versions 8, 9, and 10). Accuracy on the bundled offline samples is still 1.000 for every alias. The latency gap is the part the tiny models do not show: `challenger` (RoBERTa large) is several times slower than `champion` (DistilBERT). Bootstrap did not reset the 40% weight before this simulate. On a fresh volume the same command serves review traffic on `champion` only, as in moment 2.
+The router was running `torch` 2.15.0+cpu. Accuracy on the bundled offline samples is still 1.000 for every alias. The latency gap is the part the tiny models do not show: `challenger` (RoBERTa large) is slower than `champion` (DistilBERT). Bootstrap did not reset the 40% weight before this simulate. On a fresh volume the same command serves review traffic on `champion` only, as in moment 2.
 
 The same steps by hand:
 
