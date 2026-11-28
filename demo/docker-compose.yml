@@ -195,8 +195,12 @@ services:
           "-c",
           "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz')",
         ]
+      # /healthz is served only after startup finishes loading every alias.
+      # A cold Hugging Face download of the three real models takes several
+      # minutes. A successful probe during this window still marks the
+      # container healthy, so the light image (no download) does not wait it out.
       interval: 5s
       timeout: 5s
-      retries: 24
-      start_period: 20s
+      retries: 12
+      start_period: 12m
     restart: unless-stopped

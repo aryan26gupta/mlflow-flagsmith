@@ -9,9 +9,11 @@ import pytest
 from demo.register_models import (
     _MODEL_FILE,
     ALIASES,
+    CODE_TAG,
     SOURCE_TAG,
     alias_source_tag,
     default_tracking_uri,
+    model_code_digest,
     model_config_for,
     register_aliases,
     resolve_proxy_artifact_location,
@@ -156,6 +158,12 @@ def test_normalize_pipeline_output_batch_and_single_row() -> None:
         batch_size=1,
     )
     assert single == [{"label": "negative", "score": 0.6}]
+    wrapped = normalize_pipeline_output(
+        [[{"label": "POSITIVE", "score": 0.7}, {"label": "NEGATIVE", "score": 0.3}]],
+        batch_size=1,
+        model_id=CHAMPION,
+    )
+    assert wrapped == [{"label": "positive", "score": 0.7}]
     assert normalize_pipeline_output([], batch_size=0) == []
 
 
@@ -221,11 +229,14 @@ def test_source_tag_and_skip_decision() -> None:
     assert should_skip_registration(CHAMPION, CHAMPION) is True
     assert should_skip_registration(None, CHAMPION) is False
     assert should_skip_registration(f"tiny:{CHAMPION}", CHAMPION) is False
+    assert should_skip_registration("m", "m", existing_code="abc", desired_code="abc") is True
+    assert should_skip_registration("m", "m", existing_code=None, desired_code="abc") is False
+    assert should_skip_registration("m", "m", existing_code="old", desired_code="abc") is False
 
 
 class _Version:
     def __init__(self, source: str) -> None:
-        self.tags = {SOURCE_TAG: source}
+        self.tags = {SOURCE_TAG: source, CODE_TAG: model_code_digest()}
         self.version = "3"
 
 

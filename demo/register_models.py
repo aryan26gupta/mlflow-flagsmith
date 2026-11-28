@@ -16,7 +16,8 @@ torch. Real registrations lazy-import those libraries inside ``load_context``.
 
 The ``source_model`` tag is the Hugging Face id, or ``tiny:<id>`` for the keyword
 stand-in, so a tiny alias does not count as the real model (and the reverse).
-Re-running skips an alias whose current version already has that tag.
+Re-running skips an alias whose current version already has that tag and the
+same ``model_code`` hash of ``sentiment_model.py``. A code change is logged again.
 
 Artifacts are uploaded through the tracking server. The registered version's
 source must be an ``mlflow-artifacts:`` URI. A ``file:`` path logged on the host
@@ -27,6 +28,7 @@ is not visible inside the router container, and ``load_model`` then fails with
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 from pathlib import Path
 from typing import Any
@@ -35,6 +37,7 @@ import mlflow
 from mlflow.exceptions import MlflowException
 
 SOURCE_TAG = "source_model"
+CODE_TAG = "model_code"
 TINY_PREFIX = "tiny:"
 PROXY_ARTIFACT_PREFIX = "mlflow-artifacts:"
 _MODEL_FILE = Path(__file__).resolve().parent / "sentiment_model.py"
@@ -98,9 +101,33 @@ def source_tag(model_id: str, *, tiny: bool) -> str:
     return model_id
 
 
-def should_skip_registration(existing_source: str | None, desired_source: str) -> bool:
-    """Skip when the alias already points at a version with this ``source_model`` tag."""
-    return existing_source == desired_source
+def model_code_digest(path: Path | None = None) -> str:
+    """Short hash of the logged model file.
+
+    Registration skips an alias only when this matches the ``model_code`` tag.
+    A change to the pyfunc is logged as a new version instead of leaving the
+    alias on the previous copy of the file.
+    """
+    file = _MODEL_FILE if path is None else path
+    return hashlib.sha256(file.read_bytes()).hexdigest()[:16]
+
+
+def should_skip_registration(
+    existing_source: str | None,
+    desired_source: str,
+    *,
+    existing_code: str | None = None,
+    desired_code: str | None = None,
+) -> bool:
+    """Skip when the alias already points at this source and this model file.
+
+    ``desired_code is None`` keeps the source-only check used by older callers.
+    """
+    if existing_source != desired_source:
+        return False
+    if desired_code is None:
+        return True
+    return existing_code == desired_code
 
 
 def model_config_for(model_id: str, alias: str, *, tiny: bool) -> dict[str, Any]:
@@ -108,8 +135,8 @@ def model_config_for(model_id: str, alias: str, *, tiny: bool) -> dict[str, Any]
     return {"source_model": model_id, "alias": alias, "tiny": tiny}
 
 
-def alias_source_tag(client: Any, model_name: str, alias: str) -> str | None:
-    """Return the ``source_model`` tag for ``alias``, or ``None`` when it is unset.
+def alias_version_tag(client: Any, model_name: str, alias: str, key: str) -> str | None:
+    """Return one version tag for ``alias``, or ``None`` when the alias or tag is unset.
 
     A missing alias is ``None``. The file store reports that as
     ``RESOURCE_DOES_NOT_EXIST``. The tracking server reports it as
@@ -121,7 +148,12 @@ def alias_source_tag(client: Any, model_name: str, alias: str) -> str | None:
         if _alias_is_absent(err):
             return None
         raise
-    return _tag_value(version, SOURCE_TAG)
+    return _tag_value(version, key)
+
+
+def alias_source_tag(client: Any, model_name: str, alias: str) -> str | None:
+    """Return the ``source_model`` tag for ``alias``, or ``None`` when it is unset."""
+    return alias_version_tag(client, model_name, alias, SOURCE_TAG)
 
 
 def _alias_is_absent(err: MlflowException) -> bool:
@@ -152,7 +184,7 @@ def register_aliases(
     only: str | None = None,
     log_version: Any = None,
 ) -> list[str]:
-    """Log a version and set the alias unless the source tag already matches.
+    """Log a version and set the alias unless the source and model file already match.
 
     Returns the aliases that were skipped.
     """
@@ -165,14 +197,22 @@ def register_aliases(
         if only is not None and alias != only:
             continue
         desired = source_tag(model_id, tiny=tiny)
+        desired_code = model_code_digest()
         current = alias_source_tag(client, model_name, alias)
-        if should_skip_registration(current, desired):
+        current_code = alias_version_tag(client, model_name, alias, CODE_TAG)
+        if should_skip_registration(
+            current,
+            desired,
+            existing_code=current_code,
+            desired_code=desired_code,
+        ):
             print(f"skip {alias}: {SOURCE_TAG}={desired} already registered")
             skipped.append(alias)
             continue
         config = model_config_for(model_id, alias, tiny=tiny)
         version = writer(config, model_name=model_name, alias=alias)
         client.set_model_version_tag(model_name, version, SOURCE_TAG, desired)
+        client.set_model_version_tag(model_name, version, CODE_TAG, desired_code)
         client.set_registered_model_alias(model_name, alias, version)
         print(f"registered {alias} version {version} ({SOURCE_TAG}={desired})")
     return skipped

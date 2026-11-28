@@ -37,7 +37,7 @@ demo-up:
 # builds the light image used in CI.
 demo-up-router:
 	uv run python -m demo.bootstrap_flagsmith --ensure-secrets-only --env-file demo/.env
-	INSTALL_DEMO=$${INSTALL_DEMO:-1} $(COMPOSE) --profile demo up -d --build --wait --wait-timeout 300
+	INSTALL_DEMO=$${INSTALL_DEMO:-1} $(COMPOSE) --profile demo up -d --build --wait --wait-timeout 900
 
 demo-bootstrap:
 	uv run python -m demo.bootstrap_flagsmith --api-url http://localhost:8000/api/v1 --env-file demo/.env

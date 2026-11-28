@@ -230,6 +230,10 @@ def normalize_pipeline_output(
     """
     if batch_size < 1:
         return []
+    if batch_size == 1 and isinstance(raw, list) and len(raw) == 1 and isinstance(raw[0], list):
+        # A one-string call is still a batch. Current transformers returns
+        # [[{label, score}, ...]] instead of a flat list of class scores.
+        raw = raw[0]
     if batch_size == 1:
         return [collapse_scores(_as_scores(raw), model_id=model_id)]
     if not isinstance(raw, list) or len(raw) != batch_size:
