@@ -59,21 +59,35 @@ def default_tracking_uri() -> str:
     )
 
 
-def require_proxy_artifact_source(source: str | None, *, alias: str, version: str) -> str:
-    """Return ``source`` when the tracking server will proxy it.
+def resolve_proxy_artifact_location(
+    source: str | None,
+    artifact_location: str | None,
+    *,
+    alias: str,
+    version: str,
+) -> str:
+    """Return the ``mlflow-artifacts:`` location the router can fetch.
 
-    The router container loads ``models:/...`` with its own tracking URI. That
-    works when the registry source is ``mlflow-artifacts:``. A host filesystem
-    path, or an ``http://localhost`` URL baked in at log time, is not reachable
-    from the container.
+    MLflow 3.18 stores the registry source as ``models:/m-<id>``. The bytes live
+    at the logged model's artifact location, which is ``mlflow-artifacts:`` when
+    the server is the artifact proxy. Older servers put that URI on the version
+    source directly. A host filesystem path is not visible inside the router.
     """
     if source is not None and source.startswith(PROXY_ARTIFACT_PREFIX):
         return source
-    shown = "<missing>" if source is None else source
+    if (
+        source is not None
+        and source.startswith("models:/")
+        and artifact_location is not None
+        and artifact_location.startswith(PROXY_ARTIFACT_PREFIX)
+    ):
+        return artifact_location
+    shown_source = "<missing>" if source is None else source
+    shown_location = "<missing>" if artifact_location is None else artifact_location
     raise RuntimeError(
-        f"alias {alias!r} version {version} artifact source is {shown!r}; "
-        f"expected a {PROXY_ARTIFACT_PREFIX} URI so the router container can load it "
-        "through the MLflow artifact proxy"
+        f"alias {alias!r} version {version} artifact source is {shown_source!r} "
+        f"(location {shown_location!r}); expected a {PROXY_ARTIFACT_PREFIX} URI so the "
+        "router container can load it through the MLflow artifact proxy"
     )
 
 
@@ -190,13 +204,17 @@ def _log_version(config: dict[str, Any], *, model_name: str, alias: str) -> str:
     version = info.registered_model_version
     if not version:
         raise RuntimeError(f"alias {alias!r} was logged but not registered")
-    source = (
-        mlflow.MlflowClient(tracking_uri=tracking_uri)
-        .get_model_version(model_name, str(version))
-        .source
+    client = mlflow.MlflowClient(tracking_uri=tracking_uri)
+    registered = client.get_model_version(model_name, str(version))
+    source = registered.source
+    artifact_location = source if source and source.startswith(PROXY_ARTIFACT_PREFIX) else None
+    if source and source.startswith("models:/"):
+        model_id = source.removeprefix("models:/").split("/", 1)[0]
+        artifact_location = client.get_logged_model(model_id).artifact_location
+    checked = resolve_proxy_artifact_location(
+        source, artifact_location, alias=alias, version=str(version)
     )
-    checked = require_proxy_artifact_source(source, alias=alias, version=str(version))
-    print(f"artifact source for {alias} version {version}: {checked}")
+    print(f"artifact location for {alias} version {version}: {checked}")
     return str(version)
 
 

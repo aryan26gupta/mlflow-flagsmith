@@ -14,7 +14,7 @@ from demo.register_models import (
     default_tracking_uri,
     model_config_for,
     register_aliases,
-    require_proxy_artifact_source,
+    resolve_proxy_artifact_location,
     should_skip_registration,
     source_tag,
 )
@@ -49,15 +49,25 @@ def test_default_tracking_uri_prefers_mlflow_then_demo_env(
     assert default_tracking_uri() == "http://override:5001"
 
 
-def test_require_proxy_artifact_source_rejects_host_paths() -> None:
+def test_resolve_proxy_artifact_location_accepts_the_proxy() -> None:
     uri = "mlflow-artifacts:/1/run/artifacts/model"
-    assert require_proxy_artifact_source(uri, alias="champion", version="3") == uri
+    assert resolve_proxy_artifact_location(uri, None, alias="champion", version="3") == uri
+    logged = "mlflow-artifacts:/0/models/m-abc/artifacts"
+    assert (
+        resolve_proxy_artifact_location("models:/m-abc", logged, alias="champion", version="1")
+        == logged
+    )
     with pytest.raises(RuntimeError, match="mlflow-artifacts:"):
-        require_proxy_artifact_source(
-            "/Users/me/mlruns/1/run/artifacts/model", alias="champion", version="3"
+        resolve_proxy_artifact_location(
+            "/Users/me/mlruns/1/run/artifacts/model",
+            None,
+            alias="champion",
+            version="3",
         )
-    with pytest.raises(RuntimeError, match="<missing>"):
-        require_proxy_artifact_source(None, alias="social", version="1")
+    with pytest.raises(RuntimeError, match="models:/m-abc"):
+        resolve_proxy_artifact_location(
+            "models:/m-abc", "file:///tmp/mlruns", alias="social", version="1"
+        )
 
 
 def test_import_does_not_load_transformers_torch_or_datasets() -> None:
