@@ -11,8 +11,10 @@ from demo.register_models import (
     ALIASES,
     SOURCE_TAG,
     alias_source_tag,
+    default_tracking_uri,
     model_config_for,
     register_aliases,
+    require_proxy_artifact_source,
     should_skip_registration,
     source_tag,
 )
@@ -33,6 +35,29 @@ from mlflow.protos.databricks_pb2 import (
 
 CHAMPION = ALIASES["champion"]
 SOCIAL = ALIASES["social"]
+
+
+def test_default_tracking_uri_prefers_mlflow_then_demo_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    monkeypatch.delenv("MLFLOW_FLAGSMITH_MLFLOW_TRACKING_URI", raising=False)
+    assert default_tracking_uri() == "http://localhost:5001"
+    monkeypatch.setenv("MLFLOW_FLAGSMITH_MLFLOW_TRACKING_URI", "http://demo:5001")
+    assert default_tracking_uri() == "http://demo:5001"
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "http://override:5001")
+    assert default_tracking_uri() == "http://override:5001"
+
+
+def test_require_proxy_artifact_source_rejects_host_paths() -> None:
+    uri = "mlflow-artifacts:/1/run/artifacts/model"
+    assert require_proxy_artifact_source(uri, alias="champion", version="3") == uri
+    with pytest.raises(RuntimeError, match="mlflow-artifacts:"):
+        require_proxy_artifact_source(
+            "/Users/me/mlruns/1/run/artifacts/model", alias="champion", version="3"
+        )
+    with pytest.raises(RuntimeError, match="<missing>"):
+        require_proxy_artifact_source(None, alias="social", version="1")
 
 
 def test_import_does_not_load_transformers_torch_or_datasets() -> None:

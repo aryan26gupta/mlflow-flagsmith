@@ -30,7 +30,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-serve = ["fastapi", "uvicorn[standard]", "prometheus-client"]
+# mlflow-skinny does not depend on numpy or pandas, but mlflow.pyfunc imports both
+# at load time. Without them, `mlflow.pyfunc.load_model` fails for every pyfunc,
+# including the tiny models-from-code classifiers.
+serve = ["fastapi", "uvicorn[standard]", "prometheus-client", "numpy", "pandas"]
 demo = ["mlflow>=3.0", "transformers", "torch", "datasets", "httpx"]
 
 [project.scripts]

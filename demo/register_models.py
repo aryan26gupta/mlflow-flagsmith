@@ -17,6 +17,11 @@ torch. Real registrations lazy-import those libraries inside ``load_context``.
 The ``source_model`` tag is the Hugging Face id, or ``tiny:<id>`` for the keyword
 stand-in, so a tiny alias does not count as the real model (and the reverse).
 Re-running skips an alias whose current version already has that tag.
+
+Artifacts are uploaded through the tracking server. The registered version's
+source must be an ``mlflow-artifacts:`` URI. A ``file:`` path logged on the host
+is not visible inside the router container, and ``load_model`` then fails with
+"Could not find an MLmodel configuration file".
 """
 
 from __future__ import annotations
@@ -31,7 +36,9 @@ from mlflow.exceptions import MlflowException
 
 SOURCE_TAG = "source_model"
 TINY_PREFIX = "tiny:"
+PROXY_ARTIFACT_PREFIX = "mlflow-artifacts:"
 _MODEL_FILE = Path(__file__).resolve().parent / "sentiment_model.py"
+_DEFAULT_TRACKING_URI = "http://localhost:5001"
 
 # alias -> Hugging Face model id
 ALIASES: dict[str, str] = {
@@ -41,6 +48,33 @@ ALIASES: dict[str, str] = {
 }
 
 _ABSENT = frozenset({"RESOURCE_DOES_NOT_EXIST", "NOT_FOUND", "ENDPOINT_NOT_FOUND"})
+
+
+def default_tracking_uri() -> str:
+    """Host tracking URI: ``MLFLOW_TRACKING_URI``, then the demo env, then localhost."""
+    return (
+        os.environ.get("MLFLOW_TRACKING_URI")
+        or os.environ.get("MLFLOW_FLAGSMITH_MLFLOW_TRACKING_URI")
+        or _DEFAULT_TRACKING_URI
+    )
+
+
+def require_proxy_artifact_source(source: str | None, *, alias: str, version: str) -> str:
+    """Return ``source`` when the tracking server will proxy it.
+
+    The router container loads ``models:/...`` with its own tracking URI. That
+    works when the registry source is ``mlflow-artifacts:``. A host filesystem
+    path, or an ``http://localhost`` URL baked in at log time, is not reachable
+    from the container.
+    """
+    if source is not None and source.startswith(PROXY_ARTIFACT_PREFIX):
+        return source
+    shown = "<missing>" if source is None else source
+    raise RuntimeError(
+        f"alias {alias!r} version {version} artifact source is {shown!r}; "
+        f"expected a {PROXY_ARTIFACT_PREFIX} URI so the router container can load it "
+        "through the MLflow artifact proxy"
+    )
 
 
 def source_tag(model_id: str, *, tiny: bool) -> str:
@@ -139,6 +173,12 @@ def _pip_requirements(tiny: bool) -> list[str]:
 def _log_version(config: dict[str, Any], *, model_name: str, alias: str) -> str:
     # Avoid copying this repo's uv.lock into every version (it pulls the whole project).
     os.environ["MLFLOW_LOG_UV_FILES"] = "false"
+    tracking_uri = mlflow.get_tracking_uri()
+    if not str(tracking_uri).startswith(("http://", "https://")):
+        raise RuntimeError(
+            f"tracking URI {tracking_uri!r} is not an HTTP tracking server; "
+            "refusing to log artifacts onto the local filesystem"
+        )
     with mlflow.start_run(run_name=f"register-{alias}"):
         info = mlflow.pyfunc.log_model(
             name="model",
@@ -150,6 +190,13 @@ def _log_version(config: dict[str, Any], *, model_name: str, alias: str) -> str:
     version = info.registered_model_version
     if not version:
         raise RuntimeError(f"alias {alias!r} was logged but not registered")
+    source = (
+        mlflow.MlflowClient(tracking_uri=tracking_uri)
+        .get_model_version(model_name, str(version))
+        .source
+    )
+    checked = require_proxy_artifact_source(source, alias=alias, version=str(version))
+    print(f"artifact source for {alias} version {version}: {checked}")
     return str(version)
 
 
@@ -157,8 +204,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--tracking-uri",
-        default=os.environ.get("MLFLOW_TRACKING_URI", "http://localhost:5001"),
-        help="MLflow tracking URI (default: $MLFLOW_TRACKING_URI or http://localhost:5001)",
+        default=default_tracking_uri(),
+        help=(
+            "MLflow tracking URI (default: $MLFLOW_TRACKING_URI, "
+            "$MLFLOW_FLAGSMITH_MLFLOW_TRACKING_URI, or http://localhost:5001)"
+        ),
     )
     parser.add_argument("--model-name", default="sentiment-classifier")
     parser.add_argument("--only", choices=tuple(ALIASES), default=None)

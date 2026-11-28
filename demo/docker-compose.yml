@@ -95,6 +95,12 @@ services:
     image: ghcr.io/mlflow/mlflow:v3.18.0
     # The image has no entrypoint; its default command is `python3`.
     entrypoint: ["mlflow"]
+    # MLflow 3.18 compares the Host header, port included, to this list.
+    # An entry is a wildcard only when it contains '*'; otherwise it is exact.
+    # localhost:* and 127.0.0.1:* cover the host UI (localhost:5001,
+    # 127.0.0.1:5001) and the in-container healthcheck (127.0.0.1:5000).
+    # mlflow:5000 is the name the router uses. A bare '*' would turn DNS
+    # rebinding protection off, so it is not the default.
     command:
       - server
       - --host
@@ -103,11 +109,16 @@ services:
       - "5000"
       - --backend-store-uri
       - sqlite:////mlflow/mlflow.db
+      # New experiments store mlflow-artifacts: URIs. The server writes the
+      # bytes under --artifacts-destination and clients download them through
+      # the tracking server, so the router does not need this volume mounted.
+      - --default-artifact-root
+      - mlflow-artifacts:/
       - --artifacts-destination
       - /mlflow/artifacts
       - --serve-artifacts
       - --allowed-hosts
-      - "*"
+      - "localhost:*,127.0.0.1:*,mlflow:5000"
     volumes:
       - mlflow-data:/mlflow
     ports:
@@ -132,9 +143,10 @@ services:
       context: ..
       dockerfile: Dockerfile
       args:
-        # The demo extra pulls full MLflow (and torch). `mlflow.pyfunc` imports numpy,
-        # which mlflow-skinny does not install. Set INSTALL_DEMO=0 to build the slim image.
-        INSTALL_DEMO: ${INSTALL_DEMO:-1}
+        # 0 (default): serve extra only. Tiny models-from-code pyfuncs load.
+        # 1: also install the demo extra so the real Hugging Face models load.
+        # `make demo-up-router` and `make demo` pass INSTALL_DEMO=1.
+        INSTALL_DEMO: ${INSTALL_DEMO:-0}
     env_file:
       - path: .env
         required: false
@@ -149,6 +161,9 @@ services:
       MLFLOW_FLAGSMITH_FLAG_KEY: sentiment_model
       MLFLOW_FLAGSMITH_DEFAULT_ALIAS: champion
       MLFLOW_FLAGSMITH_ALIASES: champion,challenger,social
+      # Local evaluation otherwise caches flag state for 60s, which makes a
+      # weight change look like a no-op during the demo.
+      MLFLOW_FLAGSMITH_ENVIRONMENT_REFRESH_INTERVAL_SECONDS: "5"
       HF_HOME: /hf-home
       # Present only after `make demo-bootstrap`. Empty is allowed so `compose config` works before that.
       MLFLOW_FLAGSMITH_FLAGSMITH_ENVIRONMENT_KEY: ${MLFLOW_FLAGSMITH_FLAGSMITH_ENVIRONMENT_KEY:-}

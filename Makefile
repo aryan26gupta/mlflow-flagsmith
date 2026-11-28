@@ -1,5 +1,6 @@
 .PHONY: install install-all lint format typecheck test test-integration check clean \
-	demo-up demo-up-router demo-bootstrap demo-down demo-clean
+	demo-up demo-up-router demo-bootstrap demo-models demo-simulate demo \
+	demo-down demo-clean
 
 install:
 	uv sync
@@ -32,12 +33,33 @@ demo-up:
 	uv run python -m demo.bootstrap_flagsmith --ensure-secrets-only --env-file demo/.env
 	$(COMPOSE) up -d --wait --wait-timeout 180
 
+# Full demo image (torch + transformers). `INSTALL_DEMO=0 make demo-up-router`
+# builds the light image used in CI.
 demo-up-router:
 	uv run python -m demo.bootstrap_flagsmith --ensure-secrets-only --env-file demo/.env
-	$(COMPOSE) --profile demo up -d --build --wait --wait-timeout 300
+	INSTALL_DEMO=$${INSTALL_DEMO:-1} $(COMPOSE) --profile demo up -d --build --wait --wait-timeout 300
 
 demo-bootstrap:
 	uv run python -m demo.bootstrap_flagsmith --api-url http://localhost:8000/api/v1 --env-file demo/.env
+
+# Real Hugging Face models. `TINY=1` registers the keyword stand-ins (no downloads).
+demo-models:
+	set -a; if [ -f demo/.env ]; then . ./demo/.env; fi; set +a; \
+	uv run python -m demo.register_models $(if $(TINY),--tiny,)
+
+# Short offline traffic. Override with `SIMULATE_ARGS="--offline-samples --users 20"`.
+SIMULATE_ARGS ?= --offline-samples --users 40 --concurrency 4
+
+demo-simulate:
+	uv run python -m demo.simulate $(SIMULATE_ARGS)
+
+# Full walkthrough: real models and the demo extra. `TINY=1 make demo` stays small.
+demo:
+	$(MAKE) demo-up
+	$(MAKE) demo-bootstrap
+	$(MAKE) demo-models
+	$(MAKE) demo-up-router
+	$(MAKE) demo-simulate
 
 demo-down:
 	$(COMPOSE) --profile demo down

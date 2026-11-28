@@ -1,9 +1,10 @@
 # Router image for the demo stack.
 #
-# Reproducible install from uv.lock. The serving extra is `serve`.
-# The optional `demo` extra (transformers, torch, datasets, httpx) is already
-# declared in pyproject.toml; pass --build-arg INSTALL_DEMO=1 to include it.
-# This Dockerfile does not modify pyproject.toml or uv.lock.
+# Reproducible install from uv.lock. The `serve` extra is enough to load a
+# models-from-code pyfunc (it includes numpy and pandas, which mlflow.pyfunc
+# imports and mlflow-skinny does not). Pass --build-arg INSTALL_DEMO=1 to also
+# install the `demo` extra (transformers, torch, datasets) for the real
+# Hugging Face classifiers. The default is the light image.
 
 FROM python:3.12-slim-bookworm
 
