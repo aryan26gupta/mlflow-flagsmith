@@ -1,0 +1,228 @@
+"""Sentiment pyfunc normalisation, tiny models, and alias idempotency."""
+
+from __future__ import annotations
+
+import sys
+from typing import Any
+
+import pytest
+from demo.register_models import (
+    ALIASES,
+    SOURCE_TAG,
+    SentimentModel,
+    alias_source_tag,
+    coerce_texts,
+    collapse_scores,
+    normalize_pipeline_output,
+    register_aliases,
+    sentiment_class,
+    should_skip_registration,
+    source_tag,
+    tiny_sentiment,
+)
+from mlflow.exceptions import MlflowException
+from mlflow.protos.databricks_pb2 import INTERNAL_ERROR, RESOURCE_DOES_NOT_EXIST
+
+CHAMPION = ALIASES["champion"]
+SOCIAL = ALIASES["social"]
+
+
+def test_import_does_not_load_transformers_torch_or_datasets() -> None:
+    import demo.register_models  # noqa: F401
+
+    assert "transformers" not in sys.modules
+    assert "torch" not in sys.modules
+    assert "datasets" not in sys.modules
+
+
+def test_collapse_scores_binary_labels() -> None:
+    assert collapse_scores(
+        [{"label": "POSITIVE", "score": 0.2}, {"label": "NEGATIVE", "score": 0.8}]
+    ) == {"label": "negative", "score": 0.8}
+    assert collapse_scores([{"label": "LABEL_1", "score": 0.91}], model_id=CHAMPION) == {
+        "label": "positive",
+        "score": 0.91,
+    }
+
+
+def test_collapse_scores_maps_neutral_to_the_stronger_polar_class() -> None:
+    # Neutral is the top class; positive still beats negative.
+    assert collapse_scores(
+        [
+            {"label": "neutral", "score": 0.5},
+            {"label": "positive", "score": 0.3},
+            {"label": "negative", "score": 0.2},
+        ],
+        model_id=SOCIAL,
+    ) == {"label": "positive", "score": 0.3}
+    # cardiffnlp config ids: LABEL_1 is neutral, LABEL_2 positive, LABEL_0 negative.
+    assert collapse_scores(
+        [
+            {"label": "LABEL_1", "score": 0.7},
+            {"label": "LABEL_2", "score": 0.2},
+            {"label": "LABEL_0", "score": 0.1},
+        ],
+        model_id=SOCIAL,
+    ) == {"label": "positive", "score": 0.2}
+
+
+def test_collapse_scores_ties_and_neutral_only_are_negative() -> None:
+    assert collapse_scores(
+        [
+            {"label": "positive", "score": 0.4},
+            {"label": "negative", "score": 0.4},
+            {"label": "neutral", "score": 0.2},
+        ]
+    ) == {"label": "negative", "score": 0.4}
+    assert collapse_scores([{"label": "NEUTRAL", "score": 0.9}]) == {
+        "label": "negative",
+        "score": 0.0,
+    }
+
+
+def test_sentiment_class_rejects_ambiguous_label_ids() -> None:
+    assert sentiment_class("POSITIVE") == "positive"
+    with pytest.raises(ValueError, match="unrecognised"):
+        sentiment_class("LABEL_1")
+
+
+def test_normalize_pipeline_output_batch_and_single_row() -> None:
+    batch = [
+        [{"label": "POSITIVE", "score": 0.9}, {"label": "NEGATIVE", "score": 0.1}],
+        [{"label": "NEGATIVE", "score": 0.8}, {"label": "POSITIVE", "score": 0.2}],
+    ]
+    labels = [
+        row["label"] for row in normalize_pipeline_output(batch, batch_size=2, model_id=CHAMPION)
+    ]
+    assert labels == ["positive", "negative"]
+    single = normalize_pipeline_output(
+        [{"label": "negative", "score": 0.6}, {"label": "positive", "score": 0.4}],
+        batch_size=1,
+    )
+    assert single == [{"label": "negative", "score": 0.6}]
+    assert normalize_pipeline_output([], batch_size=0) == []
+
+
+def test_coerce_texts_accepts_the_shapes_predict_may_see() -> None:
+    assert coerce_texts("hello") == ["hello"]
+    assert coerce_texts(["a", "b"]) == ["a", "b"]
+    assert coerce_texts({"inputs": ["a", "b"]}) == ["a", "b"]
+    assert coerce_texts([{"sentence": "hi"}]) == ["hi"]
+
+    class _Column:
+        def tolist(self) -> list[str]:
+            return ["great"]
+
+    class _Frame:
+        def __init__(self) -> None:
+            self.columns = ["text"]
+
+        def __getitem__(self, key: str) -> _Column:
+            assert key == "text"
+            return _Column()
+
+    assert coerce_texts(_Frame()) == ["great"]
+    with pytest.raises(TypeError):
+        coerce_texts(3)
+
+
+def test_tiny_sentiment_is_deterministic_and_alias_specific() -> None:
+    assert tiny_sentiment("This film is great", alias="champion") == {
+        "label": "positive",
+        "score": 1.0,
+    }
+    assert tiny_sentiment("This film is terrible", alias="challenger")["label"] == "negative"
+    assert tiny_sentiment("hello there", alias="social") == {"label": "negative", "score": 0.5}
+    assert tiny_sentiment("this is lit", alias="social")["label"] == "positive"
+    assert tiny_sentiment("this is lit", alias="champion")["label"] == "negative"
+    mixed = tiny_sentiment("great but terrible and awful", alias="champion")
+    assert mixed["label"] == "negative"
+    assert mixed["score"] == pytest.approx(2 / 3)
+
+
+def test_tiny_model_predict_returns_one_record_per_string() -> None:
+    model = SentimentModel(CHAMPION, "champion", tiny=True)
+    assert model.predict(None, ["a great movie"]) == [{"label": "positive", "score": 1.0}]
+    labels = [row["label"] for row in model.predict(None, ["great", "terrible"])]
+    assert labels == ["positive", "negative"]
+    assert model.predict(None, []) == []
+    state = model.__getstate__()
+    assert state["_pipeline"] is None
+    assert state["alias"] == "champion"
+
+
+def test_source_tag_and_skip_decision() -> None:
+    assert source_tag(CHAMPION, tiny=False) == CHAMPION
+    assert source_tag(CHAMPION, tiny=True) == f"tiny:{CHAMPION}"
+    assert should_skip_registration(CHAMPION, CHAMPION) is True
+    assert should_skip_registration(None, CHAMPION) is False
+    assert should_skip_registration(f"tiny:{CHAMPION}", CHAMPION) is False
+
+
+class _Version:
+    def __init__(self, source: str) -> None:
+        self.tags = {SOURCE_TAG: source}
+        self.version = "3"
+
+
+class _Client:
+    def __init__(self, sources: dict[str, str | None]) -> None:
+        self.sources = sources
+        self.tags: list[tuple[Any, ...]] = []
+        self.aliases: list[tuple[Any, ...]] = []
+
+    def get_model_version_by_alias(self, model_name: str, alias: str) -> _Version:
+        del model_name
+        source = self.sources.get(alias)
+        if source is None:
+            raise MlflowException("missing alias", RESOURCE_DOES_NOT_EXIST)
+        return _Version(source)
+
+    def set_model_version_tag(self, name: str, version: str, key: str, value: str) -> None:
+        self.tags.append((name, version, key, value))
+
+    def set_registered_model_alias(self, name: str, alias: str, version: str) -> None:
+        self.aliases.append((name, alias, version))
+
+
+def test_register_aliases_skips_a_matching_source_tag() -> None:
+    client = _Client(
+        {
+            "champion": f"tiny:{CHAMPION}",
+            "challenger": None,
+            "social": "some-other-model",
+        }
+    )
+    logged: list[str] = []
+
+    def log_version(model: SentimentModel, *, model_name: str, alias: str) -> str:
+        del model_name
+        assert model.tiny is True
+        logged.append(alias)
+        return "9"
+
+    skipped = register_aliases(
+        client,
+        model_name="sentiment-classifier",
+        tiny=True,
+        log_version=log_version,
+    )
+    assert skipped == ["champion"]
+    assert logged == ["challenger", "social"]
+    assert client.aliases == [
+        ("sentiment-classifier", "challenger", "9"),
+        ("sentiment-classifier", "social", "9"),
+    ]
+    assert client.tags[0][2:] == (SOURCE_TAG, f"tiny:{ALIASES['challenger']}")
+    assert alias_source_tag(client, "sentiment-classifier", "champion") == f"tiny:{CHAMPION}"
+    assert alias_source_tag(client, "sentiment-classifier", "challenger") is None
+
+
+def test_alias_source_tag_reraises_unexpected_registry_errors() -> None:
+    class _Broken:
+        def get_model_version_by_alias(self, model_name: str, alias: str) -> None:
+            del model_name, alias
+            raise MlflowException("registry down", INTERNAL_ERROR)
+
+    with pytest.raises(MlflowException, match="registry down"):
+        alias_source_tag(_Broken(), "sentiment-classifier", "champion")
