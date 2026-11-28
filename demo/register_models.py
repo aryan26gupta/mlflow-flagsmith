@@ -1,0 +1,183 @@
+"""Register sentiment classifiers as MLflow pyfunc versions of one registered model.
+
+The model class lives in ``demo/sentiment_model.py`` and is logged as model code
+(``python_model=<path>``), not cloudpickle. MLflow copies that file into the
+artifact and executes it on load, so the serving process does not need ``demo``
+on ``sys.path``. Each alias passes ``source_model``, ``alias``, and ``tiny``
+through ``model_config``.
+
+``/v1/predict`` forwards ``inputs`` unchanged to ``PyFuncModel.predict``. This demo
+sends a list of strings (one sentence per request). Each returned row is
+``{"label": "positive" | "negative", "score": float}``. See
+``demo.sentiment_model.collapse_scores`` for the three-class neutral mapping.
+
+``--tiny`` logs deterministic keyword models and does not import transformers or
+torch. Real registrations lazy-import those libraries inside ``load_context``.
+
+The ``source_model`` tag is the Hugging Face id, or ``tiny:<id>`` for the keyword
+stand-in, so a tiny alias does not count as the real model (and the reverse).
+Re-running skips an alias whose current version already has that tag.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+from typing import Any
+
+import mlflow
+from mlflow.exceptions import MlflowException
+
+SOURCE_TAG = "source_model"
+TINY_PREFIX = "tiny:"
+_MODEL_FILE = Path(__file__).resolve().parent / "sentiment_model.py"
+
+# alias -> Hugging Face model id
+ALIASES: dict[str, str] = {
+    "champion": "distilbert-base-uncased-finetuned-sst-2-english",
+    "challenger": "siebert/sentiment-roberta-large-english",
+    "social": "cardiffnlp/twitter-roberta-base-sentiment-latest",
+}
+
+_ABSENT = frozenset({"RESOURCE_DOES_NOT_EXIST", "NOT_FOUND", "ENDPOINT_NOT_FOUND"})
+
+
+def source_tag(model_id: str, *, tiny: bool) -> str:
+    """Tag value stored on the registered model version."""
+    if tiny:
+        return f"{TINY_PREFIX}{model_id}"
+    return model_id
+
+
+def should_skip_registration(existing_source: str | None, desired_source: str) -> bool:
+    """Skip when the alias already points at a version with this ``source_model`` tag."""
+    return existing_source == desired_source
+
+
+def model_config_for(model_id: str, alias: str, *, tiny: bool) -> dict[str, Any]:
+    """``model_config`` passed to the logged model code for one alias."""
+    return {"source_model": model_id, "alias": alias, "tiny": tiny}
+
+
+def alias_source_tag(client: Any, model_name: str, alias: str) -> str | None:
+    """Return the ``source_model`` tag for ``alias``, or ``None`` when it is unset.
+
+    A missing alias is ``None``. The file store reports that as
+    ``RESOURCE_DOES_NOT_EXIST``. The tracking server reports it as
+    ``INVALID_PARAMETER_VALUE`` with "not found" in the message.
+    """
+    try:
+        version = client.get_model_version_by_alias(model_name, alias)
+    except MlflowException as err:
+        if _alias_is_absent(err):
+            return None
+        raise
+    return _tag_value(version, SOURCE_TAG)
+
+
+def _alias_is_absent(err: MlflowException) -> bool:
+    code = getattr(err, "error_code", None)
+    if code in _ABSENT:
+        return True
+    return code == "INVALID_PARAMETER_VALUE" and "not found" in str(err).lower()
+
+
+def _tag_value(version: Any, key: str) -> str | None:
+    tags = getattr(version, "tags", None)
+    if tags is None:
+        return None
+    if isinstance(tags, dict):
+        value = tags.get(key)
+        return None if value is None else str(value)
+    for tag in tags:
+        if getattr(tag, "key", None) == key:
+            return str(tag.value)
+    return None
+
+
+def register_aliases(
+    client: Any,
+    *,
+    model_name: str,
+    tiny: bool,
+    only: str | None = None,
+    log_version: Any = None,
+) -> list[str]:
+    """Log a version and set the alias unless the source tag already matches.
+
+    Returns the aliases that were skipped.
+    """
+    if only is not None and only not in ALIASES:
+        known = ", ".join(ALIASES)
+        raise ValueError(f"unknown alias {only!r}; expected one of {known}")
+    skipped: list[str] = []
+    writer = log_version or _log_version
+    for alias, model_id in ALIASES.items():
+        if only is not None and alias != only:
+            continue
+        desired = source_tag(model_id, tiny=tiny)
+        current = alias_source_tag(client, model_name, alias)
+        if should_skip_registration(current, desired):
+            print(f"skip {alias}: {SOURCE_TAG}={desired} already registered")
+            skipped.append(alias)
+            continue
+        config = model_config_for(model_id, alias, tiny=tiny)
+        version = writer(config, model_name=model_name, alias=alias)
+        client.set_model_version_tag(model_name, version, SOURCE_TAG, desired)
+        client.set_registered_model_alias(model_name, alias, version)
+        print(f"registered {alias} version {version} ({SOURCE_TAG}={desired})")
+    return skipped
+
+
+def _pip_requirements(tiny: bool) -> list[str]:
+    if tiny:
+        return ["mlflow>=3.0"]
+    return ["mlflow>=3.0", "transformers", "torch"]
+
+
+def _log_version(config: dict[str, Any], *, model_name: str, alias: str) -> str:
+    # Avoid copying this repo's uv.lock into every version (it pulls the whole project).
+    os.environ["MLFLOW_LOG_UV_FILES"] = "false"
+    with mlflow.start_run(run_name=f"register-{alias}"):
+        info = mlflow.pyfunc.log_model(
+            name="model",
+            python_model=str(_MODEL_FILE),
+            model_config=config,
+            registered_model_name=model_name,
+            pip_requirements=_pip_requirements(bool(config["tiny"])),
+        )
+    version = info.registered_model_version
+    if not version:
+        raise RuntimeError(f"alias {alias!r} was logged but not registered")
+    return str(version)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--tracking-uri",
+        default=os.environ.get("MLFLOW_TRACKING_URI", "http://localhost:5001"),
+        help="MLflow tracking URI (default: $MLFLOW_TRACKING_URI or http://localhost:5001)",
+    )
+    parser.add_argument("--model-name", default="sentiment-classifier")
+    parser.add_argument("--only", choices=tuple(ALIASES), default=None)
+    parser.add_argument(
+        "--tiny",
+        action="store_true",
+        help="register deterministic keyword models instead of downloading Hugging Face weights",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    mlflow.set_tracking_uri(args.tracking_uri)
+    client = mlflow.MlflowClient(tracking_uri=args.tracking_uri)
+    print(f"tracking uri {args.tracking_uri} model {args.model_name} tiny={args.tiny}")
+    register_aliases(client, model_name=args.model_name, tiny=args.tiny, only=args.only)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
