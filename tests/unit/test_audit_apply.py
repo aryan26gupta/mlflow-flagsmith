@@ -537,3 +537,34 @@ def test_equal_timestamp_reread_still_records_the_live_cohort() -> None:
     assert store.model_tags["flagsmith.experiment.last_change_at.7.4"].startswith(
         "2021-06-18T07:50:26"
     )
+
+
+def test_equal_timestamp_with_an_unchanged_default_still_moves_the_experiment_status() -> None:
+    """Starting an experiment keeps the default at 100% control; only the status moves."""
+    store = FakeStore()
+    control_only = FakeFlagState(variants=(("challenger", 0.0), ("social", 0.0)))
+    body = _flag_body(variants={"challenger": 0, "social": 0})
+    created = WebhookHandler(
+        _settings(), store, FakeLookup((_cohort(status="created"),)), control_only
+    ).handle(body, _sign(body))
+    assert created.outcome == "applied"
+    assert store.model_tags["flagsmith.experiment.status"] == "created"
+    default_tags = {
+        key: value for key, value in store.model_tags.items() if "experiment" not in key
+    }
+
+    # Same timestamp, different body (a late intermediate state), so the live default is read.
+    tied = _retimed(_flag_body(), TS, variants={"challenger": 20, "social": 10})
+    started = WebhookHandler(
+        _settings(), store, FakeLookup((_cohort(status="running"),)), control_only
+    ).handle(tied, _sign(tied))
+    assert started.outcome == "applied"
+    assert store.model_tags["flagsmith.experiment.status"] == "running"
+    assert {
+        key: value for key, value in store.model_tags.items() if "experiment" not in key
+    } == default_tags
+
+    repeat = WebhookHandler(
+        _settings(), store, FakeLookup((_cohort(status="running"),)), control_only
+    ).handle(tied, _sign(tied))
+    assert repeat.outcome == "duplicate"

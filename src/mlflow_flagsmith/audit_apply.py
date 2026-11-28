@@ -181,11 +181,14 @@ class WebhookHandler:
             variant_values=live.variants,
             default_alias=self._settings.default_alias,
         )
-        if _recorded_matches(self._store, self._settings.model_name, live.enabled, allocations):
-            return WebhookOutcome("duplicate", change_id=record.change_id)
         refreshed = with_live_state(record, enabled=live.enabled, allocations=allocations)
         # Same order as a normal apply: cohort lookup failure must not advance the default.
-        self._sync_experiment_from_lookup(refreshed)
+        # It also runs when the default is unchanged: starting an experiment keeps the
+        # default at 100% control and only moves the experiment status.
+        experiment_outcome = self._sync_experiment_from_lookup(refreshed)
+        if _recorded_matches(self._store, self._settings.model_name, live.enabled, allocations):
+            outcome: OutcomeName = "applied" if experiment_outcome == "applied" else "duplicate"
+            return WebhookOutcome(outcome, change_id=record.change_id)
         _write_record(refreshed, self._store, self._settings.model_name, self._log)
         return WebhookOutcome("applied", change_id=refreshed.change_id)
 
