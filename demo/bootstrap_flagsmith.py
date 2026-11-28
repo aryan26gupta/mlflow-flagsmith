@@ -1,9 +1,9 @@
 """Idempotent Flagsmith bootstrap for the local demo stack.
 
 Creates or reuses the admin user, organisation, project, environment, routing flag,
-social segment override, remote-config flag, Flagsmith-database warehouse, and the
-audit webhook. Re-running prints a created-versus-reused summary and does not
-duplicate those resources.
+social segment override, Flagsmith-database warehouse, and the audit webhook.
+Re-running prints a created-versus-reused summary and does not duplicate those
+resources.
 
 Usage (from the repo root)::
 
@@ -28,8 +28,6 @@ import structlog
 from pydantic import SecretStr
 
 from demo.bootstrap_logic import (
-    CONFIG_FLAG,
-    CONFIG_VALUE,
     CONTROL_ALIAS,
     ENVIRONMENT_NAME,
     MASTER_KEY_NAME,
@@ -347,7 +345,6 @@ def _ensure_flags_and_hooks(
     return (
         flag_step,
         segment_step,
-        _ensure_config_flag(http, token, project_id, client_key),
         _ensure_warehouse(admin, client_key),
         _ensure_webhook(admin, client_key, webhook_secret),
     )
@@ -658,57 +655,6 @@ def _segment_state(
     return None
 
 
-def _ensure_config_flag(
-    http: FlagsmithHttp, token: str, project_id: int, client_key: str
-) -> StepResult:
-    features = http.paginate(
-        f"projects/{project_id}/features/", token=token, params={"search": CONFIG_FLAG}
-    )
-    feature = next((item for item in features if item.get("name") == CONFIG_FLAG), None)
-    if feature is None:
-        feature = http.request(
-            "POST",
-            f"projects/{project_id}/features/",
-            token=token,
-            json={"name": CONFIG_FLAG, "type": "STANDARD", "initial_value": CONFIG_VALUE},
-        )
-        status = "created"
-    else:
-        require_feature_shape(
-            exists=True,
-            feature_type=str(feature.get("type")),
-            control_value=None,
-            expected_type="STANDARD",
-            expected_control=None,
-        )
-        status = "reused"
-    feature_id = int(feature["id"])
-    states = http.paginate(
-        f"environments/{client_key}/featurestates/",
-        token=token,
-        params={"feature": feature_id},
-    )
-    state = next((item for item in states if _link_id(item.get("feature_segment")) is None), None)
-    if state is None:
-        raise BootstrapError(f"feature {CONFIG_FLAG!r} has no environment state")
-    current = _scalar(state.get("feature_state_value"))
-    if (not state.get("enabled")) or current != CONFIG_VALUE:
-        http.request(
-            "PUT",
-            f"environments/{client_key}/featurestates/{int(state['id'])}/",
-            token=token,
-            json={
-                "feature": feature_id,
-                "enabled": True,
-                "feature_state_value": CONFIG_VALUE,
-                "multivariate_feature_state_values": [],
-            },
-        )
-        if status == "reused":
-            status = "updated"
-    return StepResult("flag confidence_threshold", status, f"remote config {CONFIG_VALUE}")  # type: ignore[arg-type]
-
-
 def _ensure_warehouse(admin: FlagsmithAdminClient, client_key: str) -> StepResult:
     assessment = read_assessment(admin, client_key)
     status, detail = warehouse_status(assessment.state.value)
@@ -776,15 +722,6 @@ def _link_id(value: Any) -> int | None:
     if isinstance(value, dict) and value.get("id") is not None:
         return int(value["id"])
     return None
-
-
-def _scalar(value: Any) -> str | None:
-    if value is None:
-        return None
-    if isinstance(value, dict):
-        inner = value.get("string_value", value.get("value"))
-        return None if inner is None else str(inner)
-    return str(value)
 
 
 if __name__ == "__main__":

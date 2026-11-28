@@ -62,13 +62,11 @@ make demo-simulate
 
 ## What bootstrap changes on a re-run
 
-The first bootstrap creates the admin user, organisation, project, environment, server-side key, webhook, warehouse, segment, and both flags. `sentiment_model` is created enabled, with `challenger` and `social` at 0% so `champion` gets the whole default split. The `social_users` override is created enabled and serves `social` at 100%. `confidence_threshold` is created enabled at `0.5`.
+The first bootstrap creates the admin user, organisation, project, environment, server-side key, webhook, warehouse, segment, and the routing flag. `sentiment_model` is created enabled, with `challenger` and `social` at 0% so `champion` gets the whole default split. The `social_users` override is created enabled and serves `social` at 100%.
 
-A later `make demo-bootstrap` reuses those named resources. It does not create a second organisation, project, feature, or webhook. Checked after `sync --weights challenger=40 --apply` and a PUT that disabled `sentiment_model`: the second bootstrap printed `reused` for every step, left the flag disabled, left the allocations at challenger 40% and social 0%, and left the segment override enabled at social 100%. Organisation, project, feature, and webhook counts stayed at 1, 1, 2, and 1.
+A later `make demo-bootstrap` reuses those named resources. It does not create a second organisation, project, feature, or webhook. Checked after `sync --weights challenger=40 --apply` and a PUT that disabled `sentiment_model`: the second bootstrap printed `reused` for every step, left the flag disabled, left the allocations at challenger 40% and social 0%, and left the segment override enabled at social 100%.
 
 It does not treat the kill switch or a `sync` split as drift. It also does not turn a disabled segment override back on, and it does not force that override back to 100% if you changed it.
-
-It does restore `confidence_threshold`. Setting that value to `0.9` and running `make demo-bootstrap` printed `updated flag confidence_threshold: remote config 0.5`, and the value was `0.5` again. The routing flag's enabled bit and percentages were unchanged by that restore. The router still does not read `confidence_threshold` (moment 4).
 
 The router caches Flagsmith locally and refreshes every 5 seconds. After each flag change below, wait for that refresh before simulating:
 
@@ -183,7 +181,7 @@ sleep 8
 uv run python -m demo.simulate --offline-samples --users 40 --concurrency 4 --seed 0
 ```
 
-After only that PUT, with `challenger` still at 100% from moment 5:
+After only that PUT, with `challenger` still at 100% from moment 4:
 
 ```text
 alias        requests accuracy   p50_ms   p95_ms   errors
@@ -232,11 +230,7 @@ champion           40    1.000      3.4     13.1        0
 
 There is no CLI subcommand that disables a flag. `sync` only has `--enable`.
 
-## 4. Remote config `confidence_threshold`
-
-Bootstrap creates a standard Flagsmith flag `confidence_threshold` with value `0.5`. The router does not read it. Serving uses only `sentiment_model` (`MLFLOW_FLAGSMITH_FLAG_KEY`). `RouteConfig.min_confidence` is accepted by the flag-value parser and then ignored. Changing `confidence_threshold` does not change predictions, metrics, or aliases. This is not a demo moment.
-
-## 5. Ramp challenger from 10% to 100%
+## 4. Ramp challenger from 10% to 100%
 
 Same UI control as moment 1. `social` stays 0, so its current allocation is kept. The control percentage is whatever is left. From the bootstrap weights (or any earlier split), apply each step, wait, and simulate:
 

@@ -24,8 +24,6 @@ VARIANT_ALIASES = ("challenger", "social")
 SEGMENT_NAME = "social_users"
 SEGMENT_TRAIT = "source"
 SEGMENT_TRAIT_VALUE = "social"
-CONFIG_FLAG = "confidence_threshold"
-CONFIG_VALUE = "0.5"
 # Flagsmith 2.295.2 stores webhook URLs in Django's URLField, which rejects a
 # single-label host such as ``router`` ("Enter a valid URL"). ``router.demo`` is a
 # compose network alias of the router service, and SSRF_ALLOWED_HOSTS includes it

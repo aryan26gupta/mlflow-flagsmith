@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import pytest
 from demo.bootstrap_logic import (
-    CONFIG_VALUE,
     CONTROL_ALIAS,
     DEFAULT_ADMIN_EMAIL,
     ENV_KEY_ORDER,
@@ -259,7 +258,7 @@ def test_bootstrap_assignments_cover_integration_and_router_names() -> None:
     summary = render_summary(
         (
             StepResult("audit webhook", "reused", WEBHOOK_URL),
-            StepResult("flag confidence_threshold", "created", CONFIG_VALUE),
+            StepResult("segment social_users", "created", "trait source == social"),
         )
     )
     assert "reused" in summary and "created" in summary
