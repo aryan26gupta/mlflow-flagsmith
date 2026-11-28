@@ -1,0 +1,176 @@
+# Local Flagsmith + MLflow + optional router for the mlflow-flagsmith demo.
+# `make demo-up` starts everything except `router` (profile `demo`), so CI can
+# boot Flagsmith and MLflow without building the router image.
+# Infra secrets use ${VAR:?...}. Router credentials are filled by
+# `make demo-bootstrap` and stay optional here so this file still loads before that.
+
+name: mlflow-flagsmith-demo
+
+x-flagsmith-env: &flagsmith-env
+  DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/flagsmith
+  USE_POSTGRES_FOR_ANALYTICS: "true"
+  ENVIRONMENT: production
+  DJANGO_ALLOWED_HOSTS: "*"
+  FLAGSMITH_DOMAIN: localhost:8000
+  DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?DJANGO_SECRET_KEY is required}
+  WAREHOUSE_CREDENTIALS_SECRET: ${WAREHOUSE_CREDENTIALS_SECRET:?WAREHOUSE_CREDENTIALS_SECRET is required}
+  TASK_RUN_METHOD: TASK_PROCESSOR
+  EXPERIMENTATION_ENABLED: "true"
+
+x-flagsmith-image: &flagsmith-image docker.flagsmith.com/flagsmith/flagsmith:2.295.2
+
+volumes:
+  pgdata:
+  mlflow-data:
+  hf-cache:
+
+services:
+  postgres:
+    image: postgres:15.5-alpine
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: flagsmith
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -d flagsmith -U postgres"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+      start_period: 20s
+    restart: unless-stopped
+
+  migrate-db:
+    image: *flagsmith-image
+    command: [migrate]
+    environment:
+      <<: *flagsmith-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  flagsmith:
+    image: *flagsmith-image
+    command: [serve]
+    environment:
+      <<: *flagsmith-env
+      # Registration validates the webhook URL in this process, not only at delivery.
+      SSRF_ALLOWED_HOSTS: router
+    ports:
+      - "8000:8000"
+    depends_on:
+      migrate-db:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/liveness')",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 20s
+    restart: unless-stopped
+
+  flagsmith-task-processor:
+    image: *flagsmith-image
+    command: [run-task-processor]
+    environment:
+      <<: *flagsmith-env
+      # Docker DNS name of the router, so webhook delivery may leave the compose network.
+      SSRF_ALLOWED_HOSTS: router
+    depends_on:
+      migrate-db:
+        condition: service_completed_successfully
+      flagsmith:
+        condition: service_healthy
+    restart: unless-stopped
+
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v3.18.0
+    command:
+      - server
+      - --host
+      - 0.0.0.0
+      - --port
+      - "5000"
+      - --backend-store-uri
+      - sqlite:////mlflow/mlflow.db
+      - --artifacts-destination
+      - /mlflow/artifacts
+      - --serve-artifacts
+    volumes:
+      - mlflow-data:/mlflow
+    ports:
+      - "5001:5000"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health')",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 15s
+    restart: unless-stopped
+
+  router:
+    profiles: ["demo"]
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      args:
+        INSTALL_DEMO: ${INSTALL_DEMO:-0}
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      MLFLOW_FLAGSMITH_HOST: 0.0.0.0
+      MLFLOW_FLAGSMITH_PORT: "8080"
+      MLFLOW_FLAGSMITH_FLAGSMITH_API_URL: http://flagsmith:8000/api/v1/
+      MLFLOW_FLAGSMITH_EVENTS_API_URL: http://flagsmith:8000/api/
+      MLFLOW_FLAGSMITH_ADMIN_API_URL: http://flagsmith:8000/api/v1/
+      MLFLOW_FLAGSMITH_MLFLOW_TRACKING_URI: http://mlflow:5000
+      MLFLOW_FLAGSMITH_MODEL_NAME: sentiment-classifier
+      MLFLOW_FLAGSMITH_FLAG_KEY: sentiment_model
+      MLFLOW_FLAGSMITH_DEFAULT_ALIAS: champion
+      MLFLOW_FLAGSMITH_ALIASES: champion,challenger,social
+      HF_HOME: /hf-home
+      # Present only after `make demo-bootstrap`. Empty is allowed so `compose config` works before that.
+      MLFLOW_FLAGSMITH_FLAGSMITH_ENVIRONMENT_KEY: ${MLFLOW_FLAGSMITH_FLAGSMITH_ENVIRONMENT_KEY:-}
+      MLFLOW_FLAGSMITH_ENVIRONMENT_KEY: ${MLFLOW_FLAGSMITH_ENVIRONMENT_KEY:-}
+      MLFLOW_FLAGSMITH_ADMIN_API_KEY: ${MLFLOW_FLAGSMITH_ADMIN_API_KEY:-}
+      MLFLOW_FLAGSMITH_ADMIN_USER_TOKEN: ${MLFLOW_FLAGSMITH_ADMIN_USER_TOKEN:-}
+      MLFLOW_FLAGSMITH_PROJECT_ID: ${MLFLOW_FLAGSMITH_PROJECT_ID:-}
+      MLFLOW_FLAGSMITH_WEBHOOK_SECRET: ${MLFLOW_FLAGSMITH_WEBHOOK_SECRET:-}
+    volumes:
+      - hf-cache:/hf-home
+    ports:
+      - "8080:8080"
+    depends_on:
+      flagsmith:
+        condition: service_healthy
+      mlflow:
+        condition: service_healthy
+      flagsmith-task-processor:
+        condition: service_started
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz')",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 20s
+    restart: unless-stopped
