@@ -7,7 +7,9 @@ asserts that rejection, then posts every ``FLAG_UPDATED`` body Flagsmith queued 
 each admin action to an in-process receiver with the admin lookups. Tags are compared
 to the live state, and an earlier payload is replayed to show it does not move them.
 
-Run with ``RUN_INTEGRATION=1`` after sourcing ``.flagsmith-local/integration.env``.
+Run with ``RUN_INTEGRATION=1`` after sourcing the Flagsmith admin env.
+``FLAGSMITH_LOCAL_COMPOSE_PROJECT`` selects the compose project whose Postgres holds
+the task-processor rows (default ``flagsmith-local``).
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import socket
 import subprocess
 import threading
@@ -75,7 +78,7 @@ def _psql(query: str, **variables: int) -> str:
             "docker",
             "compose",
             "-p",
-            "flagsmith-local",
+            os.environ.get("FLAGSMITH_LOCAL_COMPOSE_PROJECT", "flagsmith-local"),
             "exec",
             "-T",
             "postgres",
