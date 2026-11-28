@@ -225,3 +225,6 @@ __marimo__/
 # MLflow local artifacts
 mlruns/
 mlartifacts/
+
+# Local maintainer notes
+docs/decisions.md

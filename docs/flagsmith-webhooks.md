@@ -93,7 +93,7 @@ Confirmed against a throwaway organisation (CLI `sync`, `experiment create --wei
 
 If a future payload does include `feature_segment`, the shape from `generate_webhook_feature_state_data` is `{segment: {id, name, description}, priority}`. `priority` is override order, not the enrolled percentage. This receiver treats `segment.name` matching `experiment-{id}-rollout` as the cohort and still reads status and `rollout_percentage` from the admin API. Any other segment, and every identity override, is ignored (`not_environment_default`).
 
-The environment-default tags stay the outside-cohort split (100% control while the experiment runs; the rollout decision after complete). The cohort is stored under `flagsmith.experiment.*`. See the README "Audit trail" section. A lookup failure answers 500 so Flagsmith retries, and the default tags are not advanced until the lookup succeeds.
+The environment-default tags stay the outside-cohort split (100% control while the experiment runs; the rollout decision after complete). The cohort is stored under `flagsmith.experiment.*`. See the README [Audit webhook](../README.md#audit-webhook) section. A lookup failure answers 500 so Flagsmith retries, and the default tags are not advanced until the lookup succeeds.
 
 Versioned environments (not the default here) also emit one `FLAG_UPDATED` per changed feature state in the same shape, then a `NEW_VERSION_PUBLISHED` summary. The summary is ignored (`summary_event`); the per-state `FLAG_UPDATED` is applied.
 
@@ -107,4 +107,4 @@ The integration test registers that rejection, points a webhook at `http://mlflo
 
 ## Tags this library writes
 
-Prefix `flagsmith.` on the model version the alias currently points at, and a summary on the registered model. See the README "Audit trail" section for the ordering rules, the actor hash, and what happens to a version that loses its alias.
+Prefix `flagsmith.` on the model version the alias currently points at, and a summary on the registered model. See the README [Audit webhook](../README.md#audit-webhook) section for the tag names, how ordering behaves, the actor hash, and what happens to a version that loses its alias.
