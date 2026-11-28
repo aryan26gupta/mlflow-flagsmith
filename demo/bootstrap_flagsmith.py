@@ -52,17 +52,18 @@ from demo.bootstrap_logic import (
     choose_server_key,
     choose_webhook_secret,
     classify_webhook,
+    environment_routing_action,
     fill_infra_secrets,
     merge_env,
     named_status,
     normalise_api_url,
-    override_is_current,
     parse_env_file,
     plan_variants,
     render_env_file,
     render_summary,
     require_feature_shape,
     resolve_admin_login,
+    segment_override_action,
     segment_override_allocations,
     trait_equals_rules,
     variant_summary,
@@ -519,13 +520,11 @@ def _ensure_routing_flag(
     if feature is None or state is None:
         raise BootstrapError(f"feature {ROUTING_FLAG!r} has no environment state")
     option_ids = {str(option.key): option.id for option in feature.options if option.key}
-    percentages = {option_ids[alias]: 0.0 for alias in VARIANT_ALIASES if alias in option_ids}
-    needs_enable = (not state.enabled) or any(item.percentage != 0.0 for item in state.allocations)
-    if needs_enable:
-        admin.update_environment_state(client_key, state, enabled=True, percentages=percentages)
     status: str = "created" if decision == "create" else variant_summary(actions)
-    if decision == "reuse" and needs_enable and status == "reused":
-        status = "updated"
+    if environment_routing_action(just_created=decision == "create") == "create_defaults":
+        # First creation only. A re-run must not re-enable a kill switch or zero sync weights.
+        percentages = {option_ids[alias]: 0.0 for alias in VARIANT_ALIASES if alias in option_ids}
+        admin.update_environment_state(client_key, state, enabled=True, percentages=percentages)
     step = StepResult(
         "flag sentiment_model",
         status,  # type: ignore[arg-type]
@@ -599,14 +598,8 @@ def _ensure_segment_override(
     link = next((item for item in links if int(item.get("segment") or 0) == segment_id), None)
     state = _segment_state(http, token, environment_id, _feature_id(admin, client_key), link)
     allocations = segment_override_allocations(option_ids)
-    social_id = option_ids["social"]
-    if state is not None and override_is_current(
-        enabled=bool(state.get("enabled")),
-        control_value=_scalar(state.get("feature_state_value")),
-        percentages=_percentages(state),
-        social_option_id=social_id,
-        value="social",
-    ):
+    if segment_override_action(state_exists=state is not None) == "leave":
+        # Includes a disabled override. Re-enabling it would undo the kill switch.
         return "reused"
     if state is None:
         feature_id = _feature_id(admin, client_key)
@@ -625,25 +618,7 @@ def _ensure_segment_override(
             },
         )
         return "created"
-    # Segment overrides are not addressable at
-    # ``/environments/{key}/featurestates/{id}/`` (Flagsmith 2.295.2 returns 404).
-    # ``PUT /features/featurestates/{id}/`` accepts them when the value is the
-    # typed object, not a bare string, and ``environment`` is the numeric id.
-    segment_link = int(link["id"]) if link is not None else state.get("feature_segment")
-    http.request(
-        "PUT",
-        f"features/featurestates/{int(state['id'])}/",
-        token=token,
-        json={
-            "feature": _feature_id(admin, client_key),
-            "environment": environment_id,
-            "enabled": True,
-            "feature_state_value": {"type": "unicode", "string_value": "social"},
-            "feature_segment": segment_link,
-            "multivariate_feature_state_values": _mv_payload(state, allocations),
-        },
-    )
-    return "updated"
+    raise BootstrapError("segment override disappeared before it could be created")
 
 
 def _project_of(admin: FlagsmithAdminClient, client_key: str, option_ids: Mapping[str, int]) -> int:
@@ -810,39 +785,6 @@ def _scalar(value: Any) -> str | None:
         inner = value.get("string_value", value.get("value"))
         return None if inner is None else str(inner)
     return str(value)
-
-
-def _percentages(state: Mapping[str, Any]) -> dict[int, float]:
-    percentages: dict[int, float] = {}
-    for item in state.get("multivariate_feature_state_values") or []:
-        if isinstance(item, dict) and item.get("multivariate_feature_option") is not None:
-            percentages[int(item["multivariate_feature_option"])] = float(
-                item.get("percentage_allocation") or 0
-            )
-    return percentages
-
-
-def _mv_payload(state: Mapping[str, Any], allocations: Mapping[int, float]) -> list[dict[str, Any]]:
-    rows = []
-    seen: set[int] = set()
-    for item in state.get("multivariate_feature_state_values") or []:
-        if not isinstance(item, dict):
-            continue
-        option_id = int(item["multivariate_feature_option"])
-        seen.add(option_id)
-        row: dict[str, Any] = {
-            "multivariate_feature_option": option_id,
-            "percentage_allocation": allocations.get(
-                option_id, float(item.get("percentage_allocation") or 0)
-            ),
-        }
-        if item.get("id") is not None:
-            row["id"] = int(item["id"])
-        rows.append(row)
-    for option_id, pct in allocations.items():
-        if option_id not in seen:
-            rows.append({"multivariate_feature_option": option_id, "percentage_allocation": pct})
-    return rows
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ from demo.bootstrap_logic import (
     choose_server_key,
     choose_webhook_secret,
     classify_webhook,
+    environment_routing_action,
     events_url_for_admin_api,
     fill_infra_secrets,
     merge_env,
@@ -35,6 +36,7 @@ from demo.bootstrap_logic import (
     render_summary,
     require_feature_shape,
     resolve_admin_login,
+    segment_override_action,
     segment_override_allocations,
     trait_equals_rules,
     variant_summary,
@@ -216,6 +218,10 @@ def test_warehouse_segment_and_api_urls() -> None:
         social_option_id=3,
         value="social",
     )
+    assert environment_routing_action(just_created=True) == "create_defaults"
+    assert environment_routing_action(just_created=False) == "leave"
+    assert segment_override_action(state_exists=False) == "create"
+    assert segment_override_action(state_exists=True) == "leave"
     with pytest.raises(BootstrapConflict, match="social"):
         segment_override_allocations({"challenger": 2})
     assert normalise_api_url("http://localhost:8000/api/v1/") == "http://localhost:8000/api/v1"

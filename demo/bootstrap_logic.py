@@ -313,6 +313,31 @@ def segment_override_allocations(option_ids: Mapping[str, int]) -> dict[int, flo
     }
 
 
+def environment_routing_action(*, just_created: bool) -> Literal["leave", "create_defaults"]:
+    """Set the demo defaults only when this bootstrap created the flag.
+
+    A re-run returns ``leave``. The enabled bit is the kill switch and the
+    variant percentages are whatever ``sync`` last wrote. Neither is drift.
+    ``create_defaults`` means enabled, with every variant at 0% so the control
+    alias receives the whole default split.
+    """
+    if just_created:
+        return "create_defaults"
+    return "leave"
+
+
+def segment_override_action(*, state_exists: bool) -> Literal["leave", "create"]:
+    """Create the social override once. Do not rewrite it afterwards.
+
+    Turning the override off is part of the kill switch. A later bootstrap
+    leaves that choice, and leaves the override's split, instead of forcing
+    ``social`` back to 100%.
+    """
+    if state_exists:
+        return "leave"
+    return "create"
+
+
 def override_is_current(
     *,
     enabled: bool,
