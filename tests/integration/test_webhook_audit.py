@@ -3,8 +3,9 @@
 Flagsmith 2.295.2 refuses to store a webhook URL that resolves to a private address, and
 ``host.docker.internal`` does (see ``docs/flagsmith-webhooks.md``). The container can open
 a TCP connection to the host; it cannot be *configured* to deliver there. This test
-asserts that rejection, then posts the real ``FLAG_UPDATED`` body Flagsmith queued for a
-non-resolving URL at the in-process receiver and checks the MLflow tags.
+asserts that rejection, then posts every ``FLAG_UPDATED`` body Flagsmith queued after
+each admin action to an in-process receiver with the admin lookups. Tags are compared
+to the live state, and an earlier payload is replayed to show it does not move them.
 
 Run with ``RUN_INTEGRATION=1`` after sourcing ``.flagsmith-local/integration.env``.
 """
@@ -33,6 +34,7 @@ from mlflow_flagsmith.adapters.flagsmith_admin import (
     AdminCredential,
     FlagsmithAdminClient,
     FlagsmithExperimentLookup,
+    FlagsmithFlagStateLookup,
 )
 from mlflow_flagsmith.adapters.mlflow_tags import MlflowAuditStore
 from mlflow_flagsmith.admin_models import NewExperiment
@@ -58,96 +60,112 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _wait_for_payload(flag: str, accept: Any = None) -> dict[str, Any]:
-    """Return the newest queued FLAG_UPDATED body for ``flag`` that ``accept`` allows.
+def _psql(query: str, **variables: int) -> str:
+    """Run ``query`` against the local Flagsmith database.
 
-    The audit log that triggers the webhook is delayed about a second
-    (``core/signals.py``), so this polls. ``accept`` receives the ``new_state`` object.
-    The default accept is the environment-default state whose challenger allocation is 20.
+    ``variables`` are psql ``-v`` bindings (``:name`` in the SQL). Values are ints.
     """
-    # Fixed SQL: the feature name is filtered in Python, not interpolated.
-    query = (
-        "SELECT serialized_args FROM task_processor_task "
-        "WHERE task_identifier LIKE '%call_webhook_with_failure_mail_after_retries%' "
-        "ORDER BY id DESC LIMIT 40"
+    bindings: list[str] = []
+    for name, value in variables.items():
+        if not isinstance(value, int):
+            raise TypeError(f"{name} must be an int")
+        bindings.extend(["-v", f"{name}={value}"])
+    completed = subprocess.run(  # noqa: S603
+        [  # noqa: S607
+            "docker",
+            "compose",
+            "-p",
+            "flagsmith-local",
+            "exec",
+            "-T",
+            "postgres",
+            "psql",
+            "-U",
+            "postgres",
+            "-d",
+            "flagsmith",
+            "-t",
+            "-A",
+            "-F",
+            "\x1f",
+            *bindings,
+        ],
+        input=query,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
     )
-    deadline = time.monotonic() + 15
+    if completed.returncode != 0:
+        raise RuntimeError(completed.stderr.strip() or "psql failed")
+    return completed.stdout
+
+
+def _max_task_id() -> int:
+    raw = _psql("SELECT COALESCE(MAX(id), 0) FROM task_processor_task").strip()
+    return int(raw or "0")
+
+
+def _payloads_after(flag: str, after_id: int) -> list[dict[str, Any]]:
+    """FLAG_UPDATED bodies for ``flag`` queued after ``after_id``, oldest task id first.
+
+    One admin write enqueues several tasks. The trigger is delayed about a second and
+    builds the body when it runs, so this waits until the set of new rows has stayed
+    still for two seconds. The feature name is filtered in Python; ``after_id`` is an int.
+    """
+    query = (
+        "SELECT id, serialized_args FROM task_processor_task "
+        "WHERE id > :after_id "
+        "AND task_identifier LIKE '%call_webhook_with_failure_mail_after_retries%' "
+        "ORDER BY id"
+    )
+    deadline = time.monotonic() + 20
+    last: list[tuple[int, dict[str, Any]]] = []
+    stable_for = 0.0
+    last_poll = time.monotonic()
     last_error = ""
     while time.monotonic() < deadline:
-        completed = subprocess.run(  # noqa: S603
-            [  # noqa: S607
-                "docker",
-                "compose",
-                "-p",
-                "flagsmith-local",
-                "exec",
-                "-T",
-                "postgres",
-                "psql",
-                "-U",
-                "postgres",
-                "-d",
-                "flagsmith",
-                "-t",
-                "-A",
-                "-c",
-                query,
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        if completed.returncode != 0:
-            last_error = completed.stderr.strip()
+        try:
+            current = _flag_rows(_psql(query, after_id=after_id), flag)
+        except RuntimeError as err:
+            last_error = str(err)
+            current = []
+        now = time.monotonic()
+        if current and [(task_id, payload["event_type"]) for task_id, payload in current] == [
+            (task_id, payload["event_type"]) for task_id, payload in last
+        ]:
+            stable_for += now - last_poll
+            if stable_for >= 2:
+                return [payload for _task_id, payload in current]
         else:
-            for line in completed.stdout.splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                args = json.loads(line)
-                payload = args[1] if isinstance(args, list) and len(args) > 1 else None
-                if not isinstance(payload, dict) or payload.get("event_type") != "FLAG_UPDATED":
-                    continue
-                state = (payload.get("data") or {}).get("new_state") or {}
-                if (state.get("feature") or {}).get("name") != flag:
-                    continue
-                if accept is None:
-                    segment = state.get("feature_segment")
-                    if segment is not None or state.get("identity") is not None:
-                        continue
-                    allocations = state.get("multivariate_feature_state_values") or []
-                    matched = any(
-                        float(item.get("percentage_allocation") or 0) == 20 for item in allocations
-                    )
-                    if matched:
-                        return payload
-                elif accept(state):
-                    return payload
-        time.sleep(0.5)
+            stable_for = 0.0
+            last = current
+        last_poll = now
+        time.sleep(0.4)
+    if last:
+        return [payload for _task_id, payload in last]
     pytest.fail(f"Flagsmith did not queue a FLAG_UPDATED payload for {flag}. {last_error}")
 
 
-def _all_variants_zero(state: dict[str, Any]) -> bool:
-    if state.get("feature_segment") is not None or state.get("identity") is not None:
-        return False
-    allocations = state.get("multivariate_feature_state_values") or []
-    return bool(allocations) and all(
-        float(item.get("percentage_allocation") or 0) == 0 for item in allocations
-    )
+def _flag_rows(raw: str, flag: str) -> list[tuple[int, dict[str, Any]]]:
+    found: list[tuple[int, dict[str, Any]]] = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or "\x1f" not in line:
+            continue
+        task_id_text, args_text = line.split("\x1f", 1)
+        args = json.loads(args_text)
+        payload = args[1] if isinstance(args, list) and len(args) > 1 else None
+        if not isinstance(payload, dict) or payload.get("event_type") != "FLAG_UPDATED":
+            continue
+        state = (payload.get("data") or {}).get("new_state") or {}
+        if (state.get("feature") or {}).get("name") != flag:
+            continue
+        found.append((int(task_id_text), payload))
+    return found
 
 
-def _social_takes_all(state: dict[str, Any]) -> bool:
-    if state.get("feature_segment") is not None or state.get("identity") is not None:
-        return False
-    for item in state.get("multivariate_feature_state_values") or []:
-        option = item.get("multivariate_feature_option") or {}
-        if option.get("value") == "social" and float(item.get("percentage_allocation") or 0) == 100:
-            return True
-    return False
-
-
-def _post(port: int, payload: dict[str, Any]) -> None:
+def _post(port: int, payload: dict[str, Any]) -> dict[str, Any]:
     body = json.dumps(payload, sort_keys=True).encode()
     signature = hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest()
     response = requests.post(
@@ -157,7 +175,16 @@ def _post(port: int, payload: dict[str, Any]) -> None:
         timeout=10,
     )
     assert response.status_code == 200, response.text
-    assert response.json()["outcome"] == "applied"
+    body_json: dict[str, Any] = response.json()
+    return body_json
+
+
+def _deliver_new(port: int, flag: str, after_id: int) -> list[dict[str, Any]]:
+    """Post every FLAG_UPDATED queued for ``flag`` since ``after_id`` and return them."""
+    payloads = _payloads_after(flag, after_id)
+    for payload in payloads:
+        _post(port, payload)
+    return payloads
 
 
 def test_flag_change_is_tagged_on_the_registered_model(
@@ -189,6 +216,7 @@ def test_flag_change_is_tagged_on_the_registered_model(
                 settings,
                 MlflowAuditStore(registry),
                 FlagsmithExperimentLookup(admin, sandbox.environment_key),
+                FlagsmithFlagStateLookup(admin, sandbox.environment_key),
             ),
             settings,
         )
@@ -218,38 +246,29 @@ def test_flag_change_is_tagged_on_the_registered_model(
 
         sink = "http://mlflow-flagsmith.invalid/webhooks/flagsmith"
         admin.create_environment_webhook(sandbox.environment_key, sink, SECRET)
+        before_weights = _max_task_id()
         admin.update_environment_state(
             sandbox.environment_key,
             state,
             enabled=True,
             percentages={challenger.id: 20, social.id: 10},
         )
-
-        payload = _wait_for_payload(flag)
-        body = json.dumps(payload, sort_keys=True).encode()
-        signature = hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest()
-        response = requests.post(
-            f"http://127.0.0.1:{port}/webhooks/flagsmith",
-            data=body,
-            headers={"Content-Type": "application/json", "X-Flagsmith-Signature": signature},
-            timeout=10,
-        )
-        assert response.status_code == 200, response.text
-        assert response.json()["outcome"] == "applied"
+        weight_payloads = _deliver_new(port, flag, before_weights)
 
         registered = registry.get_registered_model(model)
+        watermark = f"flagsmith.last_change_at.{sandbox.environment_id}.{feature.id}"
         split = json.loads(registered.tags["flagsmith.split"])
-        assert split["champion"] == 70
-        assert split["challenger"] == 20
-        assert split["social"] == 10
+        assert split == {"challenger": 20, "champion": 70, "social": 10}
         assert registered.tags["flagsmith.enabled"] == "true"
         assert registered.tags["flagsmith.environment"] == "it-env"
+        assert registered.tags[watermark]
         actor = registered.tags["flagsmith.changed_by"]
         assert "@" not in actor
         champion = registry.get_model_version_by_alias(model, "champion")
         assert champion.tags["flagsmith.allocation_pct"] == "70"
         assert champion.tags["flagsmith.flag_key"] == flag
 
+        before_experiment = _max_task_id()
         created = admin.create_experiment(
             sandbox.environment_key,
             NewExperiment(
@@ -262,8 +281,7 @@ def test_flag_change_is_tagged_on_the_registered_model(
             ),
         )
         admin.start_experiment(sandbox.environment_key, created.id)
-        running = _wait_for_payload(flag, _all_variants_zero)
-        _post(port, running)
+        _deliver_new(port, flag, before_experiment)
         registered = registry.get_registered_model(model)
         assert json.loads(registered.tags["flagsmith.split"]) == {
             "challenger": 0,
@@ -286,9 +304,9 @@ def test_flag_change_is_tagged_on_the_registered_model(
             == "100"
         )
 
+        before_complete = _max_task_id()
         admin.complete_experiment(sandbox.environment_key, created.id, "variant", social.id)
-        decided = _wait_for_payload(flag, _social_takes_all)
-        _post(port, decided)
+        _deliver_new(port, flag, before_complete)
         registered = registry.get_registered_model(model)
         assert json.loads(registered.tags["flagsmith.split"])["social"] == 100
         assert registered.tags["flagsmith.experiment.status"] == "completed"
@@ -302,6 +320,12 @@ def test_flag_change_is_tagged_on_the_registered_model(
             ]
             == "0"
         )
+
+        before_replay = {key: value for key, value in registered.tags.items()}
+        replay = _post(port, weight_payloads[0])
+        assert replay["outcome"] in {"duplicate", "stale", "ignored"}
+        replayed = registry.get_registered_model(model)
+        assert replayed.tags == before_replay
     finally:
         server.should_exit = True
         thread.join(timeout=5)
