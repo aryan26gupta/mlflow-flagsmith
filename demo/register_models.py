@@ -293,8 +293,8 @@ class SentimentModel(mlflow.pyfunc.PythonModel):
     """Binary sentiment over a list of strings.
 
     ``tiny`` uses :func:`tiny_sentiment`. Otherwise ``load_context`` builds a
-    transformers text-classification pipeline for ``source_model`` and asks for
-    every class score (``top_k=None``) so neutral can be compared with the polar
+    transformers text-classification pipeline for ``source_model``. ``predict``
+    calls it with ``top_k=None`` so neutral can be compared with the polar
     classes. The pipeline object is dropped from the pickled state; serving
     rebuilds it in ``load_context``.
     """
@@ -315,12 +315,10 @@ class SentimentModel(mlflow.pyfunc.PythonModel):
         if self.tiny or self._pipeline is not None:
             return
         pipeline = _import_pipeline()
-        # device=-1 is CPU. top_k=None asks for every class, including neutral.
+        # device=-1 is CPU. Class scores are requested at call time (top_k=None).
         self._pipeline = pipeline(
             "sentiment-analysis",
             model=self.source_model,
-            truncation=True,
-            top_k=None,
             device=-1,
         )
 
@@ -338,9 +336,9 @@ class SentimentModel(mlflow.pyfunc.PythonModel):
             return [tiny_sentiment(text, alias=self.alias) for text in texts]
         if self._pipeline is None:
             self.load_context(None)
-        # A length-1 list is still a batch for the pipeline, which then returns
-        # a list of per-example score lists. Pass the raw list either way.
-        raw = self._pipeline(texts)
+        # top_k=None returns every class so neutral can be compared with the
+        # polar scores. truncation keeps long reviews inside the model window.
+        raw = self._pipeline(texts, top_k=None, truncation=True)
         if len(texts) == 1 and isinstance(raw, list) and raw and isinstance(raw[0], dict):
             # Some pipeline versions unwrap a one-example batch into class scores.
             return normalize_pipeline_output(raw, batch_size=1, model_id=self.source_model)
