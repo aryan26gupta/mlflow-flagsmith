@@ -42,6 +42,30 @@ Built by `Webhook.generate_webhook_feature_state_data` in `environments/models.p
 
 `changed_by` is the history user's **email**, or the master API key's **name**, or `""` (`features/tasks.py`, `webhooks/mappers.py` `user_or_key_to_changed_by`). `timestamp` is `history_date` formatted with `webhooks/constants.py` `WEBHOOK_DATETIME_FORMAT` (`%Y-%m-%dT%H:%M:%S.%fZ`).
 
+### Where `data.timestamp` comes from
+
+`features/tasks.py` `trigger_feature_state_change_webhooks` sets it from the environment `FeatureState` history row:
+
+```text
+history_instance = instance.history.first()
+timestamp = history_instance.history_date  # formatted as above
+```
+
+`instance` is the environment feature state, not a `MultivariateFeatureStateValue`. Variant percentages live on those child rows and have their own history, so a **weight-only** change (a variant percentage edit, or experiment create/start resetting the default weights to 0%) does **not** advance `data.timestamp`. Several deliveries then share one timestamp. The task processor also delays the trigger by about a second and reads the feature state when the task runs, so intermediate states are queued out of order and can arrive after the final one.
+
+Creating a feature also emits `FLAG_UPDATED`. `previous_state` is absent and `data.timestamp` is about `feature.created_date`. That delivery is the baseline: it is applied, and it must not overwrite a newer watermark.
+
+Ordering therefore does not break timestamp ties by arrival. The registered model stores one watermark per flag, `flagsmith.last_change_at.<environment_id>.<feature_id>` (names stand in only when an id is missing). `flagsmith.last_change_at` remains the time of the last apply and is not consulted for ordering. The experiment watermark is keyed the same way (`flagsmith.experiment.last_change_at.<environment_id>.<feature_id>`).
+
+| Comparison with the keyed watermark | Result |
+| --- | --- |
+| Incoming timestamp is older | `stale` (200, no writes) |
+| Incoming timestamp is newer, or no watermark is stored | Apply the payload, then advance the watermark |
+| Timestamps are equal | Do not trust the body. Re-read the current environment-default state (enabled, control value, multivariate percentages) from the Admin API and apply it when it differs from the tags already stored; if it is the same, `duplicate`. Option values are parsed with `parse_flag_value`, the same path as payload values. With no admin lookup configured the delivery is `ignored` (`reason=equal_timestamp_no_lookup`). A lookup failure is 500 so Flagsmith retries. |
+| Same `change_id` | `duplicate`, before the timestamp comparison. An identical retry does not re-read. |
+
+`FLAG_DELETED` uses the keyed watermark too. On an equal timestamp it still applies the deleted state from the payload (every alias at 0%, `enabled=false`) rather than re-reading. An active-experiment lookup still runs for a delivery that is applied, including an equal-timestamp re-read, so `flagsmith.experiment.*` stays on the live cohort.
+
 ## Signature
 
 `core/constants.py`: header `X-Flagsmith-Signature`.
@@ -79,7 +103,7 @@ From inside the `flagsmith` container, `host.docker.internal` resolves to `192.1
 
 Phase 6's compose file has to set `SSRF_ALLOWED_HOSTS` (see `app/settings/common.py`; it defaults to empty) to the host name the webhook will use, or the webhook URL has to be a public address. Until then a container cannot be configured to deliver to the host.
 
-The integration test registers that rejection, points a webhook at `http://mlflow-flagsmith.invalid/...` so Flagsmith still builds a real `FLAG_UPDATED` body, reads that body out of `task_processor_task.serialized_args`, and posts it to the in-process receiver. See `tests/integration/test_webhook_audit.py`.
+The integration test registers that rejection, points a webhook at `http://mlflow-flagsmith.invalid/...` so Flagsmith still builds a real `FLAG_UPDATED` body, reads the bodies queued after each admin action out of `task_processor_task`, and posts them to an in-process receiver that has the admin-backed lookups. Tags are then compared to the live environment default, and an older payload is replayed to show it does not move them. See `tests/integration/test_webhook_audit.py`.
 
 ## Tags this library writes
 
