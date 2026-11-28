@@ -107,3 +107,27 @@ class WebhookPayloadError(MlflowFlagsmithError):
 
 class WebhookBodyTooLargeError(MlflowFlagsmithError):
     """The webhook body exceeds the configured size limit."""
+
+
+class InputLimitError(MlflowFlagsmithError):
+    """A predict request has more input rows than the server allows."""
+
+
+class UnserialisablePredictionError(MlflowFlagsmithError):
+    """Model output could not be encoded as JSON.
+
+    ``value_type`` is a type name only. The output itself is never stored on the
+    exception, so logs and HTTP responses cannot leak it.
+    """
+
+    def __init__(
+        self,
+        value_type: str,
+        *,
+        alias: str | None = None,
+        model_version: str | None = None,
+    ) -> None:
+        super().__init__("prediction could not be serialized")
+        self.value_type = value_type
+        self.alias = alias
+        self.model_version = model_version

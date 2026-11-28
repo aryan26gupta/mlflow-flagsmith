@@ -288,3 +288,78 @@ class AuditSettings(BaseSettings):
         if self.webhook_secret is None:
             return None
         return self.webhook_secret.get_secret_value()
+
+
+_LOG_LEVELS = ("debug", "info", "warning", "error", "critical")
+
+
+class ServeSettings(BaseSettings):
+    """HTTP server configuration, read from ``MLFLOW_FLAGSMITH_*`` environment variables.
+
+    ``aliases`` is the same list the router is configured with. It exists here so metric
+    labels can be restricted to that set (anything else is recorded as ``other``) without
+    the serving package importing the router. The CLI constructs this from the same
+    environment as ``RouterSettings``.
+
+    ``max_in_flight`` is how many predictions may run at once. Further requests are
+    rejected immediately with HTTP 503 and ``Retry-After`` rather than queued.
+    ``max_body_bytes`` caps the raw request body; ``max_inputs`` caps how many rows a
+    predict payload may contain (a list, or the longest list column of a dataframe-like
+    dict). ``retry_after_seconds`` is the ``Retry-After`` value sent with that 503.
+    """
+
+    model_config = SettingsConfigDict(
+        env_prefix="MLFLOW_FLAGSMITH_",
+        extra="ignore",
+        frozen=True,
+    )
+
+    host: str = "127.0.0.1"
+    port: int = Field(default=8080, ge=1, le=65535)
+    max_in_flight: int = Field(default=32, ge=1)
+    max_body_bytes: int = Field(default=1_048_576, ge=1)
+    max_inputs: int = Field(default=64, ge=1)
+    retry_after_seconds: int = Field(default=1, ge=0)
+    log_level: Literal["debug", "info", "warning", "error", "critical"] = "info"
+    aliases: Annotated[list[str], NoDecode]
+
+    @field_validator("host")
+    @classmethod
+    def _host_not_blank(cls, value: str) -> str:
+        text = value.strip()
+        if not text:
+            raise ValueError("host must not be blank")
+        return text
+
+    @field_validator("log_level", mode="before")
+    @classmethod
+    def _normalise_log_level(cls, value: object) -> object:
+        if isinstance(value, str):
+            lowered = value.strip().lower()
+            if lowered not in _LOG_LEVELS:
+                raise ValueError(f"log_level must be one of {', '.join(_LOG_LEVELS)}")
+            return lowered
+        return value
+
+    @field_validator("aliases", mode="before")
+    @classmethod
+    def _parse_aliases(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        text = value.strip()
+        if text.startswith("["):
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError as err:
+                raise ValueError(f"aliases is not valid JSON: {err}") from err
+        return [part.strip() for part in text.split(",") if part.strip()]
+
+    @model_validator(mode="after")
+    def _validate_aliases(self) -> ServeSettings:
+        if not self.aliases:
+            raise ValueError("aliases must not be empty")
+        if any(not alias.strip() for alias in self.aliases):
+            raise ValueError("aliases must not contain blank entries")
+        if len(set(self.aliases)) != len(self.aliases):
+            raise ValueError(f"aliases must be unique, got {self.aliases}")
+        return self

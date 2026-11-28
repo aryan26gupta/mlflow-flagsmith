@@ -51,6 +51,7 @@ dev = [
     "pre-commit",
     "fastapi",
     "httpx",
+    "prometheus-client",
     "uvicorn",
 ]
 

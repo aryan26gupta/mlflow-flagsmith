@@ -432,3 +432,47 @@ def test_capability_guard_ignores_unreachable_version_endpoint() -> None:
     admin.fail_on["get_server_info"] = FlagsmithAdminError("404")
     h = Harness(admin)
     assert h.run("warehouse", "ensure", *BASE, "--apply")[0] == 0
+
+
+def test_serve_help_exits_zero(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc:
+        main(["serve", "--help"])
+    assert exc.value.code == 0
+    assert "one worker" in capsys.readouterr().out
+
+
+def test_serve_missing_router_settings_exits_one_without_echoing_values() -> None:
+    code, _out, err = Harness().run("serve")
+    assert code == 1
+    assert "flagsmith_environment_key" in err
+    assert "master.cli-secret-value" not in err
+
+
+def test_serve_runs_uvicorn_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key, value in {
+        "FLAGSMITH_ENVIRONMENT_KEY": "ser.test",
+        "MODEL_NAME": "sentiment-classifier",
+        "FLAG_KEY": "sentiment-routing",
+        "ALIASES": "champion,challenger",
+        "SHUTDOWN_TIMEOUT_SECONDS": "4",
+    }.items():
+        monkeypatch.setenv(f"MLFLOW_FLAGSMITH_{key}", value)
+    captured: dict[str, Any] = {}
+
+    def fake_run(app: Any, **kwargs: Any) -> None:
+        captured["app"] = app
+        captured["kwargs"] = kwargs
+
+    monkeypatch.setattr("uvicorn.run", fake_run)
+    code, _out, err = Harness().run(
+        "serve", "--host", "127.0.0.1", "--port", "9001", "--log-level", "warning"
+    )
+    assert code == 0, err
+    assert captured["kwargs"]["host"] == "127.0.0.1"
+    assert captured["kwargs"]["port"] == 9001
+    assert captured["kwargs"]["workers"] == 1
+    assert captured["kwargs"]["log_level"] == "warning"
+    assert captured["kwargs"]["access_log"] is False
+    # budget 4s plus the flush floor uvicorn must wait out
+    assert captured["kwargs"]["timeout_graceful_shutdown"] == 5.0
+    assert captured["app"].title == "mlflow-flagsmith"
