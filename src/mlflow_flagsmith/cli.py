@@ -1,4 +1,4 @@
-"""Command-line interface: ``sync``, ``experiment``, ``warehouse`` and ``doctor``.
+"""Command-line interface: ``sync``, ``experiment``, ``warehouse``, ``doctor`` and ``serve``.
 
 Every mutating command is a **dry run** unless ``--apply`` is given: it prints the plan and
 exits ``3`` if changes are pending. Exit codes: ``0`` ok / applied, ``1`` error (including
@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -23,7 +24,7 @@ from pydantic import ValidationError
 from mlflow_flagsmith import __version__
 from mlflow_flagsmith.adapters.flagsmith_admin import AuthScheme, FlagsmithAdminClient
 from mlflow_flagsmith.capabilities import experimentation_blocker
-from mlflow_flagsmith.config import AdminSettings
+from mlflow_flagsmith.config import AdminSettings, RouterSettings, ServeSettings
 from mlflow_flagsmith.doctor import run_doctor
 from mlflow_flagsmith.errors import MlflowFlagsmithError
 from mlflow_flagsmith.experiments import (
@@ -209,7 +210,32 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     sub.add_parser("doctor", parents=[common], help="read-only health checks")
+    _add_serve_parser(sub)
     return parser
+
+
+def _add_serve_parser(sub: Any) -> None:
+    """``serve`` is intentionally not a child of the admin connection flags.
+
+    It reads ``RouterSettings`` and ``ServeSettings`` from the environment (host, port
+    and log level can be overridden). Keeping the parser self-contained means another
+    subcommand can be added beside it without sharing admin options it does not use.
+    """
+    serve = sub.add_parser(
+        "serve",
+        help="serve the flag-routed inference API (one runtime, one worker)",
+        description="Serve the flag-routed inference API with one runtime and one worker. "
+        "Each process has its own Flagsmith client; do not run multiple uvicorn workers.",
+    )
+    serve.add_argument("--host", help="bind address (default: 127.0.0.1 or MLFLOW_FLAGSMITH_HOST)")
+    serve.add_argument(
+        "--port", type=int, help="bind port (default: 8080 or MLFLOW_FLAGSMITH_PORT)"
+    )
+    serve.add_argument(
+        "--log-level",
+        choices=("debug", "info", "warning", "error", "critical"),
+        help="log level (default: info or MLFLOW_FLAGSMITH_LOG_LEVEL)",
+    )
 
 
 _SETTING_FLAGS = (
@@ -261,6 +287,8 @@ def main(
     saved_logging_config = structlog.get_config()
     _configure_logging(getattr(args, "verbose", False))
     try:
+        if args.command == "serve":
+            return _cmd_serve(args)
         settings = settings_from_args(args)
         return _dispatch(args, settings, deps or CliDeps(), out)
     except ValidationError as error:
@@ -275,6 +303,81 @@ def main(
     finally:
         # The CLI sends logs to stderr; do not leak that process-wide config to callers.
         structlog.configure(**saved_logging_config)
+
+
+def _serve_overrides(args: argparse.Namespace) -> dict[str, Any]:
+    overrides: dict[str, Any] = {}
+    for name in ("host", "port", "log_level"):
+        value = getattr(args, name, None)
+        if value is not None:
+            overrides[name] = value
+    return overrides
+
+
+def _configure_serve_logging(level_name: str) -> None:
+    """JSON logs on stderr, with the per-request id merged in from context vars."""
+    level = int(getattr(logging, level_name.upper()))
+    structlog.configure(
+        processors=[
+            structlog.contextvars.merge_contextvars,
+            structlog.processors.add_log_level,
+            structlog.processors.TimeStamper(fmt="iso"),
+            structlog.processors.JSONRenderer(),
+        ],
+        wrapper_class=structlog.make_filtering_bound_logger(level),
+        logger_factory=structlog.PrintLoggerFactory(sys.stderr),
+        cache_logger_on_first_use=False,
+    )
+
+
+def _graceful_shutdown_seconds(budget: float) -> int:
+    """How long uvicorn waits for lifespan shutdown, given the runtime's budget.
+
+    ``RouterRuntime.close`` may spend the whole budget joining the refresher and still
+    use a 0.5s floor for the Flagsmith flush, so it can outlast ``budget`` by that much.
+    Uvicorn takes a whole number of seconds. Rounding the budget up and adding one
+    keeps it from cancelling ``close`` mid-flush.
+    """
+    return math.ceil(budget) + 1
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    """Serve one ``RouterRuntime`` with a single uvicorn worker.
+
+    Uvicorn owns SIGTERM and SIGINT. On either signal it stops accepting connections,
+    waits for in-flight requests up to ``timeout_graceful_shutdown``, then runs the app
+    lifespan, which calls ``runtime.close()`` once. This command does not install its
+    own signal handlers.
+
+    ``workers`` is fixed at 1. A worker is a process: several workers would be several
+    runtimes, each with its own Flagsmith client and refresher. Scale by running more
+    processes, each invoking ``serve`` once.
+    """
+    # Fields come from the environment; the CLI only overrides the serve bind options.
+    router_settings = RouterSettings()
+    serve_settings = ServeSettings(**_serve_overrides(args))
+    _configure_serve_logging(serve_settings.log_level)
+
+    # Imported here so ``sync`` / ``doctor`` work without the serve extra installed.
+    from mlflow_flagsmith.runtime import RouterRuntime
+    from mlflow_flagsmith.serving import create_app
+
+    app = create_app(lambda: RouterRuntime.from_settings(router_settings), settings=serve_settings)
+
+    import uvicorn
+
+    uvicorn.run(
+        app,
+        host=serve_settings.host,
+        port=serve_settings.port,
+        workers=1,
+        log_level=serve_settings.log_level,
+        access_log=False,
+        timeout_graceful_shutdown=_graceful_shutdown_seconds(
+            router_settings.shutdown_timeout_seconds
+        ),
+    )
+    return EXIT_OK
 
 
 def _dispatch(args: argparse.Namespace, settings: AdminSettings, deps: CliDeps, out: TextIO) -> int:

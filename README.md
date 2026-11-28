@@ -4,7 +4,7 @@ An MLflow plugin that routes inference requests between MLflow Model Registry al
 (e.g. `@champion`, `@challenger`) using Flagsmith multivariate flags with sticky
 per-identity bucketing, and records exposures and outcomes for experimentation.
 
-**Status:** pre-alpha. Routing, exposures, conversion tracking and the runtime lifecycle are implemented.
+**Status:** pre-alpha. Routing, exposures, conversion tracking, the runtime lifecycle and an HTTP serving API are implemented.
 
 ## Routing semantics
 
@@ -155,6 +155,96 @@ Admin settings (prefix `MLFLOW_FLAGSMITH_`): `ADMIN_API_URL`, `ADMIN_API_KEY`, `
 `PROJECT_ID`, `ADMIN_TIMEOUT_SECONDS` (default `10`), plus `MODEL_NAME`, `FLAG_KEY`, `DEFAULT_ALIAS`, `ALIASES`,
 `MLFLOW_TRACKING_URI` and `EVENTS_API_URL` as above. Every setting can also be given as a flag except credentials.
 Endpoint details: [docs/flagsmith-admin-api.md](docs/flagsmith-admin-api.md).
+
+## Serving
+
+`mlflow-flagsmith serve` loads `RouterSettings` and `ServeSettings` from `MLFLOW_FLAGSMITH_*`, builds one `RouterRuntime`, and serves it with a single uvicorn worker.
+
+```sh
+export MLFLOW_FLAGSMITH_FLAGSMITH_ENVIRONMENT_KEY=ser....   # server-side SDK key
+export MLFLOW_FLAGSMITH_MODEL_NAME=sentiment-classifier
+export MLFLOW_FLAGSMITH_FLAG_KEY=sentiment-routing
+export MLFLOW_FLAGSMITH_ALIASES=champion,challenger,social
+export MLFLOW_FLAGSMITH_MLFLOW_TRACKING_URI=sqlite:///mlflow.db
+
+mlflow-flagsmith serve --host 127.0.0.1 --port 8080
+```
+
+Install the server extra first: `pip install 'mlflow-flagsmith[serve]'` (or `make install-all`). The rest of the package imports without it.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `HOST` / `PORT` | `127.0.0.1` / `8080` | Bind address. Also `--host` / `--port`. |
+| `MAX_IN_FLIGHT` | `32` | Predictions allowed at once. The next request is **503** with `Retry-After` (`RETRY_AFTER_SECONDS`, default `1`). Nothing is queued. |
+| `MAX_BODY_BYTES` | `1048576` | Raw body cap. Larger requests are **413**. |
+| `MAX_INPUTS` | `64` | Max rows in `inputs` (a list, or the longest list column of a dataframe-like dict). |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warning`, `error`, `critical`. |
+
+Router settings (`FLAGSMITH_ENVIRONMENT_KEY`, `MODEL_NAME`, `FLAG_KEY`, `ALIASES`, `SHUTDOWN_TIMEOUT_SECONDS`, …) are the same ones documented above.
+
+### Endpoints
+
+Probes and metrics are unversioned. Inference is under `/v1`.
+
+```sh
+curl -sS -D- -X POST localhost:8080/v1/predict \
+  -H 'content-type: application/json' \
+  -H 'X-Request-ID: demo-1' \
+  -d '{"identifier":"user-42","inputs":["I love this"],"traits":{"plan":"pro"}}'
+
+curl -sS -X POST localhost:8080/v1/feedback \
+  -H 'content-type: application/json' \
+  -d '{"identifier":"user-42","event":"thumbs_up","value":1}'
+
+curl -sS localhost:8080/healthz
+curl -sS localhost:8080/readyz
+curl -sS localhost:8080/metrics
+```
+
+`X-Request-ID` is accepted when it is 1–128 characters of `[A-Za-z0-9._-]` and otherwise replaced with a UUID4. It is returned on every response and bound onto the request's logs. Access logs record method, route template, status, duration and request id; predict lines also record alias, source, fallback reason and an identity hash. Identifiers, inputs and traits are not logged.
+
+| Status | When |
+| --- | --- |
+| 200 | `POST /v1/predict` succeeded. `GET /healthz` (the process can answer, including while it is draining). `GET /readyz` when the runtime is ready and the process is not shutting down. |
+| 202 | `POST /v1/feedback` was valid and was processed. Body is `{"accepted": true}` when the recorder took the event, and `{"accepted": false}` when it did not: events are disabled, the runtime is already closed, or the sink failed and was isolated. A 5xx here would invite retries that cannot succeed for a disabled or closed tracker; sink failures are already counted. Read `accepted` if you need a delivery signal. |
+| 413 | Body larger than `MAX_BODY_BYTES`. |
+| 422 | Bad JSON, a failed schema check, an invalid identifier, an invalid conversion, or too many input rows. Error bodies do not echo the identifier, the inputs or the traits. |
+| 503 | Runtime not ready, shutting down (`/readyz` and `/v1/predict`), or at capacity (`Retry-After` is set). |
+| 500 | The model raised, or its output could not be turned into JSON. The model-failure body names the alias and model version only. Serialization failures are a fixed message. Stack traces and exception text are not returned. |
+
+Pandas `DataFrame` values are returned as records, `Series` and NumPy arrays as lists, and NumPy scalars as Python numbers or bools.
+
+### Metrics
+
+Names are prefixed `mlflow_flagsmith_` and scraped from a registry private to the app (not the process-global one):
+
+- `predictions_total{alias,source,fallback_reason}` — completed, serialized predictions. `fallback_reason="none"` when there was no fallback.
+- `prediction_latency_seconds{alias}` — histogram of the router-reported latency.
+- `prediction_errors_total{alias}` — the model raised, or the output was not JSON-serialisable.
+- `exposures_recorded_total{alias}` — the exposure recorder accepted the event.
+- `requests_rejected_total{reason}` — `overload` or `too_large`.
+- `feedback_total{result}` — `accepted`, `not_accepted`, or `invalid`.
+- `conversions_accepted_total`, `conversions_failed_total`, `conversions_dropped_total`, `refresh_successes_total`, `refresh_failures_total` — read from `runtime.stats` at scrape time, so scrapes do not double-count. They move only when the runtime's own counters move.
+- `ready` — 1 when the process should receive traffic, else 0.
+
+`alias` is one of the configured aliases, or `other`.
+
+### Graceful shutdown
+
+This process does not install signal handlers. Uvicorn owns `SIGTERM` and `SIGINT`:
+
+1. Uvicorn stops accepting connections.
+2. It waits for in-flight requests, up to `timeout_graceful_shutdown`. The CLI sets that to `SHUTDOWN_TIMEOUT_SECONDS` rounded up, plus one second, because `runtime.close()` may use a 0.5s floor for the Flagsmith flush after the refresher has spent the budget. Uvicorn's timeout is a whole number of seconds.
+3. Uvicorn then runs the app lifespan, which marks `/readyz` failed and calls `runtime.close()` **once**.
+4. `close` refuses new conversions, joins the alias refresher, and flushes buffered exposures and conversions.
+
+`/healthz` stays 200 through that drain. A liveness probe that went false here would `SIGKILL` the process before the flush finished. Point readiness probes at `/readyz` and liveness probes at `/healthz`.
+
+`SIGKILL` skips `close`, and anything still buffered at Flagsmith is dropped.
+
+### Scaling
+
+`serve` always starts **one worker**. Each OS process has its own runtime, its own Flagsmith client and its own refresher thread. Do not raise uvicorn's `--workers`: pass an app object and you cannot, and even via an import string that would be several independent routers. Scale by running more processes or containers, each with `mlflow-flagsmith serve`.
 
 ## Development
 
