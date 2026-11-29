@@ -92,6 +92,8 @@ All settings are environment variables prefixed `MLFLOW_FLAGSMITH_`.
 | `FLAGSMITH_API_URL` / `EVENTS_API_URL` | SDK defaults | Self-hosted API and events endpoints. |
 | `ENABLE_EVENTS` | `true` | Record exposures and conversions. |
 | `ENABLE_LOCAL_EVALUATION` | `true` | Evaluate flags locally. |
+| `ENABLE_ANALYTICS` | `false` | Report flag evaluation counts to Flagsmith's Usage chart, from a background thread. |
+| `ANALYTICS_FLUSH_INTERVAL_SECONDS` | `10` | How often usage counts are sent. |
 | `ENVIRONMENT_REFRESH_INTERVAL_SECONDS` | `60` | Flagsmith environment poll interval. |
 | `ALIAS_REFRESH_INTERVAL_SECONDS` | `30` | How often registry aliases are re-resolved. |
 | `SHUTDOWN_TIMEOUT_SECONDS` | `10` | Bound on joining the refresher and flushing events at `close()`. |

@@ -86,6 +86,8 @@ sleep 8
 
 Sign in to Flagsmith with `FLAGSMITH_ADMIN_EMAIL` and `FLAGSMITH_ADMIN_PASSWORD` from `demo/.env`. On a fresh bootstrap those are `admin@mlflow-flagsmith.demo` and `local-demo-password` unless you set them first. Open project `mlflow-flagsmith-demo`, environment `demo`.
 
+The router reports flag evaluations (`MLFLOW_FLAGSMITH_ENABLE_ANALYTICS=true`), but Flagsmith only rolls them into the `sentiment_model` Usage chart hourly, in closed 15-minute buckets. Run `make demo-usage` to do that now; traffic from the current 15 minutes shows up once that window has closed. The Identities page stays empty because the router evaluates flags locally.
+
 Load the env file before the CLI and curl commands:
 
 ```bash

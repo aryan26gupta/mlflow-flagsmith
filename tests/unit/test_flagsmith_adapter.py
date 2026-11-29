@@ -73,6 +73,30 @@ def test_decision_mapping(flag: Flag | DefaultFlag, expected: FlagDecision) -> N
     )
 
 
+class RecordingUsage:
+    def __init__(self) -> None:
+        self.keys: list[str] = []
+
+    def record(self, flag_key: str) -> None:
+        self.keys.append(flag_key)
+
+
+@pytest.mark.parametrize(
+    ("flag", "expected_keys"),
+    [
+        (_flag(), ["routing"]),
+        (_flag(enabled=False, variant=None, value="champion"), ["routing"]),
+        (DefaultFlag(enabled=False, value=None), []),
+    ],
+)
+def test_evaluate_counts_usage_for_real_flags_only(
+    flag: Flag | DefaultFlag, expected_keys: list[str]
+) -> None:
+    usage = RecordingUsage()
+    FlagsmithEvaluator(_client_returning(flag), usage).evaluate("routing", "user-1", None)
+    assert usage.keys == expected_keys
+
+
 def test_evaluate_never_records_exposure() -> None:
     client = _client_returning(_flag(experiment=EXPERIMENT_IN))
     traits = {"plan": "pro"}

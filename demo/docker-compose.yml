@@ -9,6 +9,8 @@ name: mlflow-flagsmith-demo
 x-flagsmith-env: &flagsmith-env
   DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/flagsmith
   USE_POSTGRES_FOR_ANALYTICS: "true"
+  # Write flag usage batches as they arrive instead of on the next batch after 60s.
+  FEATURE_EVALUATION_CACHE_SECONDS: "0"
   ENVIRONMENT: production
   DJANGO_ALLOWED_HOSTS: "*"
   FLAGSMITH_DOMAIN: localhost:8000
@@ -164,6 +166,8 @@ services:
       # Local evaluation otherwise caches flag state for 60s, which makes a
       # weight change look like a no-op during the demo.
       MLFLOW_FLAGSMITH_ENVIRONMENT_REFRESH_INTERVAL_SECONDS: "5"
+      # Fills the flag's Usage chart in the Flagsmith UI.
+      MLFLOW_FLAGSMITH_ENABLE_ANALYTICS: "true"
       HF_HOME: /hf-home
       # Present only after `make demo-bootstrap`. Empty is allowed so `compose config` works before that.
       MLFLOW_FLAGSMITH_FLAGSMITH_ENVIRONMENT_KEY: ${MLFLOW_FLAGSMITH_FLAGSMITH_ENVIRONMENT_KEY:-}

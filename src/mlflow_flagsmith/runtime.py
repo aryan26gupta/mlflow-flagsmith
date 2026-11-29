@@ -13,6 +13,7 @@ import mlflow
 import structlog
 from mlflow import MlflowClient
 
+from mlflow_flagsmith.adapters.flag_usage import FlagUsageReporter, build_flag_usage_reporter
 from mlflow_flagsmith.adapters.flagsmith import (
     FlagsmithConversionRecorder,
     FlagsmithEvaluator,
@@ -64,6 +65,14 @@ class Closeable(Protocol):
         ...
 
 
+class BackgroundReporter(Closeable, Protocol):
+    """A ``Closeable`` with its own sender thread, e.g. ``FlagUsageReporter``."""
+
+    def start(self) -> None:
+        """Start the sender thread."""
+        ...
+
+
 @dataclass(frozen=True)
 class RuntimeStats:
     """A point-in-time copy of the runtime's counters."""
@@ -82,9 +91,11 @@ class RouterRuntime:
     the loop only ends on ``close``, so forgetting ``close`` would hang interpreter exit
     forever. Refreshes are read-only, so being killed at exit is harmless.
 
-    The runtime also owns the ``client`` it was given. ``close`` (or leaving the context
-    manager) is still required: it flushes the Flagsmith client, and events still
-    buffered at exit (exposures, conversions) are lost if it never runs.
+    The runtime also owns the ``client`` and the optional ``usage_reporter`` it was given.
+    The reporter is started after the first successful refresh and closed before the
+    client. ``close`` (or leaving the context manager) is still required: it flushes the
+    Flagsmith client, and events still buffered at exit (exposures, conversions, usage
+    counts) are lost if it never runs.
 
     ``start`` runs the first refresh synchronously and raises ``RuntimeStartupError`` if
     it fails, so a server fails fast instead of serving as not-ready forever. A failed
@@ -109,6 +120,7 @@ class RouterRuntime:
         refresh_interval_seconds: float,
         shutdown_timeout_seconds: float = 10.0,
         events_enabled: bool = True,
+        usage_reporter: BackgroundReporter | None = None,
         logger: Any = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -122,6 +134,7 @@ class RouterRuntime:
         self._interval = refresh_interval_seconds
         self._shutdown_timeout = shutdown_timeout_seconds
         self._events_enabled = events_enabled
+        self._usage_reporter = usage_reporter
         self._clock = clock  # only ``close`` reads it, to compute the shutdown deadline
         self._log = logger or structlog.get_logger("mlflow_flagsmith.runtime")
         self._lifecycle_lock = threading.Lock()
@@ -138,16 +151,20 @@ class RouterRuntime:
     def from_settings(cls, settings: RouterSettings, *, logger: Any = None) -> RouterRuntime:
         """Build the real Flagsmith client, adapters and router from ``settings``.
 
-        Exposure and conversion recording are wired only when ``enable_events`` is true.
-        If ``mlflow_tracking_uri`` is set it becomes MLflow's process-wide tracking URI,
+        Exposure and conversion recording are wired only when ``enable_events`` is true,
+        and flag usage reporting only when ``enable_analytics`` is true. If
+        ``mlflow_tracking_uri`` is set it becomes MLflow's process-wide tracking URI,
         because ``models:/`` URIs are loaded through global state. The runtime is not
         started; use ``start()`` or ``with``.
         """
         client = build_flagsmith_client(settings)
+        usage: FlagUsageReporter | None = None
         try:
             events = settings.enable_events
+            if settings.enable_analytics:
+                usage = build_flag_usage_reporter(settings, logger=logger)
             router = FlagRoutedModel(
-                FlagsmithEvaluator(client),
+                FlagsmithEvaluator(client, usage),
                 _build_registry(settings),
                 model_name=settings.model_name,
                 flag_key=settings.flag_key,
@@ -166,9 +183,12 @@ class RouterRuntime:
                 refresh_interval_seconds=settings.alias_refresh_interval_seconds,
                 shutdown_timeout_seconds=settings.shutdown_timeout_seconds,
                 events_enabled=events,
+                usage_reporter=usage,
                 logger=logger,
             )
         except Exception:
+            if usage is not None:
+                usage.close(timeout_seconds=settings.shutdown_timeout_seconds)
             client.close(timeout_seconds=settings.shutdown_timeout_seconds)
             raise
 
@@ -216,6 +236,8 @@ class RouterRuntime:
                 target=self._refresh_loop, name="mlflow-flagsmith-refresher", daemon=True
             )
             self._thread.start()
+            if self._usage_reporter is not None:
+                self._usage_reporter.start()
             with self._state_lock:
                 self._started = True
         self._log.info("runtime_started", refresh_interval_seconds=self._interval)
@@ -223,8 +245,9 @@ class RouterRuntime:
     def close(self, timeout: float | None = None) -> None:
         """Stop the refresher and flush the client. Idempotent and thread-safe.
 
-        Order: (1) refuse new conversions, (2) stop and join the refresher, (3) flush and
-        close the client. A failure in one step is logged and does not skip the next.
+        Order: (1) refuse new conversions, (2) stop and join the refresher, (3) send the
+        remaining usage counts, (4) flush and close the client. A failure in one step is
+        logged and does not skip the next.
         ``timeout`` (default: ``shutdown_timeout_seconds``) is a single budget for the whole
         call: the refresher join may use all of it, and the client flush gets whatever
         remains, but never less than ``_MIN_FLUSH_SECONDS``. So the total can exceed the
@@ -239,6 +262,7 @@ class RouterRuntime:
                 self._closed = True
             self._tracker.close()
             self._stop_refresher(budget)
+            self._close_usage_reporter(max(deadline - self._clock(), _MIN_FLUSH_SECONDS))
             self._close_client(max(deadline - self._clock(), _MIN_FLUSH_SECONDS))
         self._log.info("runtime_closed")
 
@@ -310,6 +334,14 @@ class RouterRuntime:
             return
         if thread.is_alive():
             self._log.warning("refresher_did_not_stop", timeout_seconds=timeout)
+
+    def _close_usage_reporter(self, timeout: float) -> None:
+        if self._usage_reporter is None:
+            return
+        try:
+            self._usage_reporter.close(timeout_seconds=timeout)
+        except Exception:
+            self._log.error("usage_reporter_close_failed", exc_info=True)
 
     def _close_client(self, timeout: float) -> None:
         if self._client is None:

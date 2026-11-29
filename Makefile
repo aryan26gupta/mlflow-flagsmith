@@ -1,5 +1,5 @@
 .PHONY: install install-all lint format typecheck test test-integration check clean \
-	demo-up demo-up-router demo-bootstrap demo-models demo-simulate demo \
+	demo-up demo-up-router demo-bootstrap demo-models demo-simulate demo-usage demo \
 	demo-down demo-clean
 
 install:
@@ -52,6 +52,12 @@ SIMULATE_ARGS ?= --offline-samples --users 40 --concurrency 4
 
 demo-simulate:
 	uv run python -m demo.simulate $(SIMULATE_ARGS)
+
+# Flagsmith rolls usage into the flag's Usage chart hourly, in closed 15-minute buckets.
+# This runs that job now; usage from the still-open bucket appears after it closes.
+demo-usage:
+	$(COMPOSE) exec -T flagsmith python manage.py shell -c \
+		"from app_analytics.tasks import populate_bucket; populate_bucket(15, 60)"
 
 # Full walkthrough: real models and the demo extra. `TINY=1 make demo` stays small.
 demo:

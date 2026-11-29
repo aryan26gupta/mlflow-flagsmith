@@ -8,7 +8,13 @@ from flagsmith import EventProcessorConfig, Flagsmith
 from flagsmith.models import DefaultFlag, Flag
 
 from mlflow_flagsmith.config import RouterSettings
-from mlflow_flagsmith.ports import ConversionValue, FlagDecision, MetadataValue, TraitValue
+from mlflow_flagsmith.ports import (
+    ConversionValue,
+    FlagDecision,
+    FlagUsageRecorder,
+    MetadataValue,
+    TraitValue,
+)
 
 
 class FlagsmithEvaluator:
@@ -17,10 +23,14 @@ class FlagsmithEvaluator:
     Evaluation never records an exposure; pair it with ``FlagsmithExposureRecorder``
     so exposures are only recorded for the variant the router actually served.
     The evaluator does not own the client: call ``client.close()`` at shutdown.
+
+    If ``usage_recorder`` is given, each evaluation of a flag that exists in Flagsmith
+    is counted for its usage analytics. SDK default flags are not counted.
     """
 
-    def __init__(self, client: Flagsmith) -> None:
+    def __init__(self, client: Flagsmith, usage_recorder: FlagUsageRecorder | None = None) -> None:
         self._client = client
+        self._usage_recorder = usage_recorder
 
     def evaluate(
         self,
@@ -30,6 +40,8 @@ class FlagsmithEvaluator:
     ) -> FlagDecision:
         """Evaluate ``flag_key`` for ``identifier`` and map the result to a ``FlagDecision``."""
         flag = self._client.get_identity_flags(identifier, traits).get_flag(flag_key)
+        if self._usage_recorder is not None and isinstance(flag, Flag):
+            self._usage_recorder.record(flag_key)
         return _to_decision(flag)
 
 

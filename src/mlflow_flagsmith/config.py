@@ -24,6 +24,9 @@ class RouterSettings(BaseSettings):
     budget ``close`` spends joining the refresher thread and then flushing buffered
     events (the flush gets what remains). The flush is guaranteed at least 0.5 seconds,
     so ``close`` can exceed the budget by at most that.
+
+    ``enable_analytics`` reports flag evaluation counts to Flagsmith's usage analytics
+    every ``analytics_flush_interval_seconds``, from a background thread.
     """
 
     model_config = SettingsConfigDict(
@@ -37,6 +40,8 @@ class RouterSettings(BaseSettings):
     events_api_url: str | None = None
     enable_events: bool = True
     enable_local_evaluation: bool = True
+    enable_analytics: bool = False
+    analytics_flush_interval_seconds: float = Field(default=10, gt=0)
     environment_refresh_interval_seconds: float = Field(default=60, gt=0)
     events_max_buffer_items: int = Field(default=1000, ge=1)
     events_flush_interval_seconds: float = Field(default=10, gt=0)
