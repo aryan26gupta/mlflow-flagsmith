@@ -4,8 +4,9 @@ Flagsmith 2.295.2 refuses to store a webhook URL that resolves to a private addr
 which includes ``host.docker.internal`` under Docker Desktop (see
 ``docs/flagsmith-webhooks.md``). The container can open a TCP connection to the host; it
 cannot be *configured* to deliver there. This test asserts that rejection with a literal
-private IP, so it holds on Linux runners too, then posts every ``FLAG_UPDATED`` body Flagsmith queued after
-each admin action to an in-process receiver with the admin lookups. Tags are compared
+private IP, so it holds on Linux runners too, then posts every ``FLAG_UPDATED`` body
+Flagsmith queued after each admin action to an in-process receiver with the admin
+lookups. Tags are compared
 to the live state, and an earlier payload is replayed to show it does not move them.
 
 Run with ``RUN_INTEGRATION=1`` after sourcing the Flagsmith admin env.
