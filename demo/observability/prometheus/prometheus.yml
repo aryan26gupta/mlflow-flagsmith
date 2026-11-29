@@ -1,0 +1,12 @@
+# Scrapes the demo router only. The 5s interval keeps the Grafana panels close to
+# what `make demo-simulate` is doing; the dashboard queries assume it.
+global:
+  scrape_interval: 5s
+  scrape_timeout: 4s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: router
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["router:8080"]

@@ -1,6 +1,6 @@
 # Local Flagsmith + MLflow + optional router for the mlflow-flagsmith demo.
-# `make demo-up` starts everything except `router` (profile `demo`), so CI can
-# boot Flagsmith and MLflow without building the router image.
+# `make demo-up` starts everything except the `demo` profile (router, Prometheus,
+# Grafana), so CI can boot Flagsmith and MLflow without building the router image.
 # Infra secrets use ${VAR:?...}. Router credentials are filled by
 # `make demo-bootstrap` and stay optional here so this file still loads before that.
 
@@ -207,4 +207,66 @@ services:
       timeout: 5s
       retries: 12
       start_period: 12m
+    restart: unless-stopped
+
+  # Prometheus and Grafana only have something to show with the router, so they share
+  # its profile. Neither depends on the router: a scrape of a router that is still
+  # loading models just reports the target down, and `up --wait` does not block on it.
+  # Both are stateless. Metrics live in tmpfs and the dashboard comes from provisioning,
+  # so `make demo-down` starts the next run with empty graphs.
+  prometheus:
+    profiles: ["demo"]
+    image: prom/prometheus:v3.16.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=1d
+    volumes:
+      - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    # The image declares VOLUME /prometheus; tmpfs keeps that from leaving
+    # an anonymous volume behind after every `down`. The image runs as `nobody`,
+    # and a default tmpfs is root-owned 0755.
+    tmpfs:
+      - /prometheus:mode=1777
+    # Loopback only, like Grafana below.
+    ports:
+      - "127.0.0.1:9090:9090"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/-/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+
+  grafana:
+    profiles: ["demo"]
+    image: grafana/grafana:13.3.2
+    environment:
+      # Local demo only: anonymous users get Editor so the dashboard and Explore open
+      # without a login. The port is bound to 127.0.0.1 for that reason. Do not reuse
+      # this configuration anywhere reachable from another machine.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Editor
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/mlflow-flagsmith.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/etc/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+      start_period: 20s
     restart: unless-stopped

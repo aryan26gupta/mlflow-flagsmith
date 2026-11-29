@@ -1,6 +1,6 @@
 .PHONY: install install-all lint format typecheck test test-integration check clean \
-	demo-up demo-up-router demo-bootstrap demo-models demo-simulate demo-usage demo \
-	demo-down demo-clean
+	demo-up demo-up-router demo-bootstrap demo-models demo-simulate demo-usage demo-dashboards \
+	demo demo-down demo-clean
 
 install:
 	uv sync
@@ -34,7 +34,7 @@ demo-up:
 	$(COMPOSE) up -d --wait --wait-timeout 180
 
 # Full demo image (torch + transformers). `INSTALL_DEMO=0 make demo-up-router`
-# builds the light image used in CI.
+# builds the light image used in CI. The `demo` profile also starts Prometheus and Grafana.
 demo-up-router:
 	uv run python -m demo.bootstrap_flagsmith --ensure-secrets-only --env-file demo/.env
 	INSTALL_DEMO=$${INSTALL_DEMO:-1} $(COMPOSE) --profile demo up -d --build --wait --wait-timeout 900
@@ -58,6 +58,15 @@ demo-simulate:
 demo-usage:
 	$(COMPOSE) exec -T flagsmith python manage.py shell -c \
 		"from app_analytics.tasks import populate_bucket; populate_bucket(15, 60)"
+
+# Prometheus and Grafana come up with `demo-up-router`. `OPEN=1` also opens the dashboard.
+demo-dashboards:
+	@echo "Grafana dashboard: http://localhost:3000/d/mlflow-flagsmith-router"
+	@echo "Prometheus:        http://localhost:9090/targets"
+	@if [ -n "$(OPEN)" ]; then \
+		if command -v open >/dev/null; then open http://localhost:3000/d/mlflow-flagsmith-router; \
+		else xdg-open http://localhost:3000/d/mlflow-flagsmith-router; fi; \
+	fi
 
 # Full walkthrough: real models and the demo extra. `TINY=1 make demo` stays small.
 demo:

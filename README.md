@@ -231,6 +231,8 @@ Names are prefixed `mlflow_flagsmith_` and scraped from a registry private to th
 
 `alias` is one of the configured aliases, or `other`.
 
+The local demo (`make demo-up-router`) scrapes these into Prometheus and serves a per-alias Grafana dashboard at http://localhost:3000. See [demo/RUNBOOK.md](demo/RUNBOOK.md).
+
 ### Graceful shutdown
 
 This process does not install signal handlers. Uvicorn owns `SIGTERM` and `SIGINT`:

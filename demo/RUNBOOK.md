@@ -10,7 +10,7 @@ Local Flagsmith, MLflow, and the `mlflow-flagsmith` router, using the
 - Disk for the real-model router image. Linux installs `torch` from the PyTorch CPU index, so the image is 4.71 GB (`docker images` reports `mlflow-flagsmith-demo-router` at 4.71GB; `docker image inspect` size is 4706085917 bytes). The rebuild that produced it took 170 seconds (the `uv sync` layer was 51 seconds, exporting and unpacking 116 seconds). The previous CUDA wheel build was 20.6 GB and spent 413 seconds exporting layers. The tiny path does not install torch.
 - Laptop path: `make demo-models TINY=1` and `INSTALL_DEMO=0 make demo-up-router`. The tiny models are keyword classifiers. They do not download weights, and the router image does not install torch.
 
-Port 8000 must be free. Another Flagsmith stack on that port has to be stopped first (`docker compose -p <project> stop`, not `down -v`).
+Port 8000 must be free. Another Flagsmith stack on that port has to be stopped first (`docker compose -p <project> stop`, not `down -v`). `make demo-up-router` also needs ports 3000 (Grafana) and 9090 (Prometheus).
 
 ## Startup
 
@@ -83,6 +83,12 @@ sleep 8
 | Router liveness | http://localhost:8080/healthz |
 | Router readiness | http://localhost:8080/readyz |
 | Router metrics | http://localhost:8080/metrics |
+| Grafana dashboard | http://localhost:3000 |
+| Prometheus | http://localhost:9090 |
+
+`make demo-up-router` also starts Prometheus and Grafana (same `demo` profile); `make demo-dashboards` prints the links. Grafana opens on the `mlflow-flagsmith router` dashboard with no login: anonymous users are Editors, which is why both ports are bound to 127.0.0.1 only. Prometheus scrapes the router every 5 seconds and the panels use 1-minute rate windows, so a simulate shows up within a scrape and settles over about a minute. Metrics are held in memory; `make demo-down` clears them.
+
+The latency panels estimate p50 and p95 from the router's histogram buckets (5 ms to 10 s, default `prometheus_client` buckets), so they are approximate and differ from the simulator's exact percentiles. The exposures panel stays at 0 unless a Flagsmith experiment is running; plain flag splits do not send exposures.
 
 Sign in to Flagsmith with `FLAGSMITH_ADMIN_EMAIL` and `FLAGSMITH_ADMIN_PASSWORD` from `demo/.env`. On a fresh bootstrap those are `admin@mlflow-flagsmith.demo` and `local-demo-password` unless you set them first. Open project `mlflow-flagsmith-demo`, environment `demo`.
 
@@ -127,6 +133,8 @@ On the tiny models every bundled sample is classified correctly, and latency is 
 
 `/metrics` counts the same traffic as `mlflow_flagsmith_predictions_total` with labels `alias`, `source="flag"`, and `fallback_reason="none"`.
 
+Grafana: **Traffic share by alias** shows `challenger` taking about half of the review traffic, and **p50 latency by alias** / **p95 latency by alias** compare it with `champion`.
+
 ## 2. Segment targeting
 
 Bootstrap creates segment `social_users`: trait `source` equals `social`, and the segment override serves the `social` alias at 100%. The simulator marks about 30% of users `social` and the rest `review`.
@@ -142,6 +150,8 @@ social             12    1.000      3.2      5.1        0
 ```
 
 Review users get `champion`. Social users get `social`. Changing the environment percentages in moment 1 does not move the social users; the segment override wins.
+
+Grafana: `social` is its own series in **Requests/sec by alias** and holds about 30% in **Traffic share by alias** whatever the flag weights are.
 
 ## 3. Kill switch
 
@@ -232,6 +242,8 @@ champion           40    1.000      3.4     13.1        0
 
 There is no CLI subcommand that disables a flag. `sync` only has `--enable`.
 
+Grafana: in **Predictions/sec by routing source** the review traffic moves from `flag` to `flag_disabled`; `flag` drops to 0 once the segment override is off too. **Fallbacks/sec by reason** stays empty, because a disabled flag is not a fallback.
+
 ## 4. Ramp challenger from 10% to 100%
 
 Same UI control as moment 1. `social` stays 0, so its current allocation is kept. The control percentage is whatever is left. From the bootstrap weights (or any earlier split), apply each step, wait, and simulate:
@@ -270,6 +282,8 @@ social             12    1.000      4.2      5.4        0
 ```
 
 At 100% the control remainder is 0, so review users all get `challenger`. Social users still get `social` until the segment override is disabled (moment 3).
+
+Grafana: `challenger` steps up in **Traffic share by alias** after each simulate, and `champion` disappears from **Requests/sec by alias** at 100%.
 
 ## Audit trail
 
