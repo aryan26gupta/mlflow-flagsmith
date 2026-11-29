@@ -23,6 +23,7 @@ import asyncio
 import json
 import math
 import random
+import sys
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -456,9 +457,10 @@ async def run_simulation(
         stop.set()
         for task in tasks:
             task.cancel()
-        # A cancelled task cannot await cleanup until its cancel count is zero.
+        # On 3.11+ a cancelled task cannot await cleanup until its cancel count is zero.
+        # 3.10 has no cancel count, so catching CancelledError is enough there.
         current = asyncio.current_task()
-        if current is not None:
+        if current is not None and sys.version_info >= (3, 11):
             while current.cancelling():
                 current.uncancel()
         if tasks:
