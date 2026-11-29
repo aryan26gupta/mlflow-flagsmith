@@ -72,6 +72,17 @@ class ExposureRecorder(Protocol):
         ...
 
 
+class FlagUsageRecorder(Protocol):
+    """Counts flag evaluations for Flagsmith's usage analytics.
+
+    Called on the request path, so implementations must not do I/O or raise.
+    """
+
+    def record(self, flag_key: str) -> None:
+        """Count one evaluation of ``flag_key``."""
+        ...
+
+
 class ConversionRecorder(Protocol):
     """Records an outcome (conversion) event for an identity.
 

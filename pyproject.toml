@@ -30,8 +30,21 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-serve = ["fastapi", "uvicorn[standard]", "prometheus-client"]
+# mlflow-skinny does not depend on numpy or pandas, but mlflow.pyfunc imports both
+# at load time. Without them, `mlflow.pyfunc.load_model` fails for every pyfunc,
+# including the tiny models-from-code classifiers.
+serve = ["fastapi", "uvicorn[standard]", "prometheus-client", "numpy", "pandas"]
 demo = ["mlflow>=3.0", "transformers", "torch", "datasets", "httpx"]
+
+# Linux Docker resolves the default torch wheel to CUDA. The demo router is CPU-only.
+# macOS and other platforms keep the default PyPI wheel.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
 
 [project.scripts]
 mlflow-flagsmith = "mlflow_flagsmith.cli:main"

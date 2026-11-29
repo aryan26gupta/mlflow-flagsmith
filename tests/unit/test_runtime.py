@@ -13,6 +13,7 @@ from flagsmith import Flagsmith
 from structlog.testing import capture_logs
 
 from mlflow_flagsmith import runtime as runtime_module
+from mlflow_flagsmith.adapters.flag_usage import FlagUsageReporter
 from mlflow_flagsmith.adapters.flagsmith import FlagsmithExposureRecorder
 from mlflow_flagsmith.config import RouterSettings
 from mlflow_flagsmith.conversions import ConversionStats, ConversionTracker
@@ -378,6 +379,89 @@ def test_from_settings_without_events_has_no_recorders(wired: dict[str, Any]) ->
         assert runtime.track_conversion("user-1", "purchase") is False
     wired["client"].track_event.assert_not_called()
     _assert_closed_within_budget(wired["client"], 3)
+
+
+def test_from_settings_wires_usage_reporter_only_when_analytics_enabled(
+    wired: dict[str, Any],
+) -> None:
+    assert RouterRuntime.from_settings(_settings(), logger=QUIET)._usage_reporter is None
+    runtime = RouterRuntime.from_settings(_settings(enable_analytics=True), logger=QUIET)
+    reporter = runtime._usage_reporter
+    assert isinstance(reporter, FlagUsageReporter)
+    assert runtime._router._evaluator._usage_recorder is reporter
+    with runtime:
+        assert reporter._thread is not None and reporter._thread.is_alive()
+    assert not reporter._thread.is_alive()
+    assert reporter._closed is True
+
+
+class FakeUsageReporter:
+    def __init__(self, call_log: list[str], *, error: Exception | None = None) -> None:
+        self.call_log = call_log
+        self.error = error
+        self.close_calls: list[float] = []
+
+    def start(self) -> None:
+        self.call_log.append("usage_start")
+
+    def close(self, timeout_seconds: float) -> None:
+        self.close_calls.append(timeout_seconds)
+        self.call_log.append("usage_close")
+        if self.error is not None:
+            raise self.error
+
+
+def _runtime_with_usage(
+    reporter: FakeUsageReporter, client: FakeClient, router: FakeRouter | None = None
+) -> RouterRuntime:
+    return RouterRuntime(
+        router or FakeRouter(),
+        ConversionTracker(None),
+        client=client,
+        refresh_interval_seconds=60,
+        shutdown_timeout_seconds=5,
+        usage_reporter=reporter,
+        logger=QUIET,
+    )
+
+
+def test_usage_reporter_starts_after_refresh_and_closes_before_client() -> None:
+    call_log: list[str] = []
+    reporter = FakeUsageReporter(call_log)
+    with _runtime_with_usage(reporter, FakeClient(call_log)):
+        assert call_log == ["usage_start"]
+    assert call_log == ["usage_start", "usage_close", "client_close"]
+    assert reporter.close_calls[0] == pytest.approx(5, abs=0.5)
+
+
+def test_usage_reporter_not_started_when_first_refresh_fails() -> None:
+    call_log: list[str] = []
+    runtime = _runtime_with_usage(
+        FakeUsageReporter(call_log),
+        FakeClient(call_log),
+        FakeRouter(fail_calls={1}),
+    )
+    with pytest.raises(RuntimeStartupError):
+        runtime.start()
+    runtime.close()
+    assert call_log == ["usage_close", "client_close"]
+
+
+def test_failing_usage_reporter_close_still_closes_client() -> None:
+    call_log: list[str] = []
+    reporter = FakeUsageReporter(call_log, error=RuntimeError("boom"))
+    with capture_logs() as logs:
+        runtime = RouterRuntime(
+            FakeRouter(),
+            ConversionTracker(None),
+            client=FakeClient(call_log),
+            refresh_interval_seconds=60,
+            usage_reporter=reporter,
+            logger=structlog.get_logger(),
+        )
+        runtime.close()
+    assert call_log == ["usage_close", "client_close"]
+    assert any(log["event"] == "usage_reporter_close_failed" for log in logs)
 
 
 def test_from_settings_closes_client_if_construction_fails(
