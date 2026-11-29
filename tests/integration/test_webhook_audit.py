@@ -1,9 +1,10 @@
 """Flag-change webhook against a throwaway Flagsmith organisation.
 
-Flagsmith 2.295.2 refuses to store a webhook URL that resolves to a private address, and
-``host.docker.internal`` does (see ``docs/flagsmith-webhooks.md``). The container can open
-a TCP connection to the host; it cannot be *configured* to deliver there. This test
-asserts that rejection, then posts every ``FLAG_UPDATED`` body Flagsmith queued after
+Flagsmith 2.295.2 refuses to store a webhook URL that resolves to a private address,
+which includes ``host.docker.internal`` under Docker Desktop (see
+``docs/flagsmith-webhooks.md``). The container can open a TCP connection to the host; it
+cannot be *configured* to deliver there. This test asserts that rejection with a literal
+private IP, so it holds on Linux runners too, then posts every ``FLAG_UPDATED`` body Flagsmith queued after
 each admin action to an in-process receiver with the admin lookups. Tags are compared
 to the live state, and an earlier payload is replayed to show it does not move them.
 
@@ -50,6 +51,9 @@ from tests.integration.flagsmith_sandbox import Sandbox, make_registry, make_san
 pytestmark = [pytest.mark.integration, pytest.mark.timeout(120)]
 
 SECRET = "whsec-integration"  # noqa: S105  (throwaway webhook secret, not a server credential)
+# A literal private address. ``host.docker.internal`` only resolves under Docker Desktop;
+# on a Linux runner it is unresolvable, and Flagsmith stores unresolvable hosts.
+PRIVATE_HOST = "10.0.0.1"
 
 
 @pytest.fixture
@@ -244,9 +248,9 @@ def test_flag_change_is_tagged_on_the_registered_model(
         state = admin.get_environment_state(sandbox.environment_key, feature.id)
         assert state is not None and state.allocations
 
-        host_url = f"http://host.docker.internal:{port}/webhooks/flagsmith"
+        private_url = f"http://{PRIVATE_HOST}:{port}/webhooks/flagsmith"
         with pytest.raises(FlagsmithAdminError) as blocked:
-            admin.create_environment_webhook(sandbox.environment_key, host_url, SECRET)
+            admin.create_environment_webhook(sandbox.environment_key, private_url, SECRET)
         assert blocked.value.status_code == 400
         assert "internal" in str(blocked.value).lower() or "private" in str(blocked.value).lower()
 
